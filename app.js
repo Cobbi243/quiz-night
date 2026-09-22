@@ -89,8 +89,13 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.06';
+const APP_VERSION = '3.07';
 const CHANGELOG = [
+  { v: '3.07', date: '18.09.2026', changes: [
+    'Історія балів: клік по гравцю показує 5 останніх нарахувань і за що саме',
+    'Повторний вхід з того самого браузера більше не створює дубль гравця',
+    'Коли натискають одночасно, на мить більше не видно чужого імені — одразу правильний',
+  ]},
   { v: '3.06', date: '17.09.2026', changes: [
     'Картка гравця тепер по ширині імені, а не на весь екран',
     'На телефоні дошка більше не вилазить за поле — гортається всередині нього',
@@ -640,6 +645,14 @@ const LS_CODE = 'quiz:code';
 const LS_AVATAR = 'quiz:avatar';
 const LS_NAME = 'quiz:name';
 const LS_SETUP = 'quiz:setup';
+const LS_CID = 'quiz:cid';
+// A second identifier kept in this browser. If the auth id ever changes (some
+// in-app browsers drop it), we can still recognise it's the same person.
+function clientId(){
+  let c = lsGet(LS_CID);
+  if (!c) { c = 'c' + genId() + genId(); lsSet(LS_CID, c); }
+  return c;
+}
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k,v) => { try { localStorage.setItem(k,v); } catch {} };
 const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
@@ -3533,6 +3546,11 @@ function viewScoreEditModal(){
         <div class="modal-subtitle">Корекція балів вручну. Зміни синхронізуються одразу.</div>
         <div class="modal-score ${current < 0 ? 'negative' : ''}" id="modal-score-value">${current > 0 ? '+' : ''}${current}</div>
 
+        <div class="score-log">
+          <div class="score-log-title">Останні зміни</div>
+          <div id="score-log-list">${renderScoreLog(p)}</div>
+        </div>
+
         <div class="score-buttons">
           <button class="score-btn minus" data-action="score-delta" data-delta="-1000">−1000</button>
           <button class="score-btn minus" data-action="score-delta" data-delta="-500">−500</button>
@@ -4311,13 +4329,38 @@ async function doJoin(){
   if (!r) { state.err = `Кімнату "${c}" не знайдено. Перевір код у ведучого.`; state.loading=false; render(true); return; }
   lsSet(LS_NAME, name);
   const players = r.players || {};
-  // Check if I'm already in (reconnecting)
-  const existing = Object.values(players).find(p => p.id === state.myId);
+  const cid = clientId();
+  const existing = players[state.myId];
+
+  // Earlier copies of this same person (same browser, or same name + avatar)
+  // must be replaced, not duplicated. Their score and team carry over.
+  const lower = name.toLowerCase();
+  const ghosts = Object.values(players).filter(p =>
+    p && p.id !== state.myId && p.id !== r.hostId &&
+    ((p.cid && p.cid === cid) ||
+     ((p.name || '').trim().toLowerCase() === lower && p.avatar === state.joinAvatar))
+  );
+
+  const patch = { [`kicked/${state.myId}`]: null };
   if (!existing) {
-    players[state.myId] = { id: state.myId, name, avatar: state.joinAvatar, score: 0 };
-    // Clear any stale "kicked" flag so re-joining works
-    await update(ref(db, `rooms/${c}`), { players, [`kicked/${state.myId}`]: null });
+    const carry = ghosts[0] || {};
+    patch[`players/${state.myId}`] = {
+      id: state.myId, name, avatar: state.joinAvatar, cid,
+      score: carry.score || 0,
+      ...(carry.teamId ? { teamId: carry.teamId } : {}),
+      ...(carry.scoreLog ? { scoreLog: carry.scoreLog } : {}),
+    };
+  } else {
+    patch[`players/${state.myId}/cid`] = cid;
+    patch[`players/${state.myId}/name`] = name;
+    patch[`players/${state.myId}/avatar`] = state.joinAvatar;
   }
+  ghosts.forEach(g => {
+    patch[`players/${g.id}`] = null;
+    if (r.currentPicker === g.id) patch.currentPicker = state.myId;
+  });
+  // Write individual paths so two people joining at once can't erase each other
+  await update(ref(db, `rooms/${c}`), patch);
   state.code = c; state.isHost = (r.hostId === state.myId);
   lsSet(LS_CODE, c);
   state.screen = 'lobby'; state.loading=false; state.err = '';
@@ -5403,7 +5446,7 @@ async function buzz(){
     const res = await runTransaction(buzzedRef, (cur) => {
       if (cur) return; // someone already buzzed — abort, keep theirs
       return state.myId;
-    });
+    }, { applyLocally: false });
     if (!res.committed || res.snapshot.val() !== state.myId) return; // we didn't win
   } catch (e) {
     console.error('[buzz transaction]', e);
@@ -5437,6 +5480,7 @@ async function judge(correctStr){
   if (r.questionState !== 'dd_answer' && !r.buzzedPlayer) return;
   const {ci, qi} = r.currentCell;
   const q = r.pack.categories[ci].questions[qi];
+  const qLabel = `${r.pack.categories[ci].name || ''} · ${q.value}`;
   const buzzedId = r.buzzedPlayer;
   const players = { ...r.players };
   const patch = {};
@@ -5469,7 +5513,8 @@ async function judge(correctStr){
       teamScores[myTeam] = (teamScores[myTeam] || 0) + stake;
       patch.teamScores = teamScores;
     }
-    if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) + stake };
+    if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) + stake,
+      scoreLog: addScoreLog(players[scorerId], stake, `✓ ${isDD ? '🎲 ' : ''}${qLabel}`) };
     patch[`usedCells/${ci}-${qi}`] = true;
     patch.currentPicker = scorerId || buzzedId;
     if (scorerId) {
@@ -5497,7 +5542,8 @@ async function judge(correctStr){
       teamScores[myTeam] = (teamScores[myTeam] || 0) - stake;
       patch.teamScores = teamScores;
     }
-    if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) - stake };
+    if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) - stake,
+      scoreLog: addScoreLog(players[scorerId], -stake, `✗ ${isDD ? '🎲 ' : ''}${qLabel}`) };
     if (scorerId) {
       patch[`gameStats/${scorerId}/wrong`] = ((r.gameStats?.[scorerId]?.wrong) || 0) + 1;
       patch[`gameStats/${scorerId}/lost`] = ((r.gameStats?.[scorerId]?.lost) || 0) + stake;
@@ -5603,7 +5649,8 @@ async function timeoutAnswerPhase(){
     const pl = { ...fresh.players };
     const sid = fresh.ddPlayer;
     const tScoresDD = { ...(fresh.teamScores || {}) };
-    if (sid && pl[sid]) pl[sid] = { ...pl[sid], score: (pl[sid].score||0) - bet };
+    if (sid && pl[sid]) pl[sid] = { ...pl[sid], score: (pl[sid].score||0) - bet,
+      scoreLog: addScoreLog(pl[sid], -bet, '⏱ 🎲 час вийшов') };
     if (isTeamMode(fresh)) {
       const t = pl[sid]?.teamId;
       if (t) tScoresDD[t] = (tScoresDD[t] || 0) - bet;
@@ -5627,7 +5674,8 @@ async function timeoutAnswerPhase(){
   const q = fresh.pack.categories[ci].questions[qi];
   const buzzedId = fresh.buzzedPlayer;
   const players = { ...fresh.players };
-  players[buzzedId] = { ...players[buzzedId], score: (players[buzzedId].score||0) - q.value };
+  players[buzzedId] = { ...players[buzzedId], score: (players[buzzedId].score||0) - q.value,
+    scoreLog: addScoreLog(players[buzzedId], -q.value, `⏱ час вийшов · ${q.value}`) };
   const newAttempted = [...(fresh.attemptedBy||[]), buzzedId];
   // Team mode: deduct from the team and count attempts per team
   const tMode = isTeamMode(fresh);
@@ -5929,6 +5977,11 @@ async function judgeFinalPlayer(entityKey, verdict){
     patch[`teamScores/${entityKey.slice(1)}`] = newScore;
   } else {
     patch[`players/${entityKey}/score`] = newScore;
+    const pl0 = r.players?.[entityKey];
+    const delta0 = newScore - (pl0?.score || 0);
+    if (pl0 && delta0 !== 0) {
+      patch[`players/${entityKey}/scoreLog`] = addScoreLog(pl0, delta0, verdict === 'correct' ? '✓ Фінал' : '✗ Фінал');
+    }
   }
   await update(ref(db, `rooms/${state.code}`), patch);
 }
@@ -5946,6 +5999,35 @@ async function finalizeFinal(){
   }
 }
 
+// ============== SCORE HISTORY ==============
+// Keeps the last few score changes on each player so the host can check what
+// actually happened (e.g. whether a click landed as "correct" or "wrong").
+const SCORE_LOG_SIZE = 5;
+function scoreLogOf(p){
+  const l = p && p.scoreLog;
+  if (!l) return [];
+  return Array.isArray(l) ? l.filter(Boolean) : Object.values(l).filter(Boolean);
+}
+function addScoreLog(p, delta, why){
+  const log = scoreLogOf(p).slice(-(SCORE_LOG_SIZE - 1));
+  log.push({ d: delta, why: why || '', t: Date.now() });
+  return log;
+}
+function renderScoreLog(p){
+  const log = scoreLogOf(p).slice().reverse();
+  if (!log.length) return `<div style="font-size:12px; color:var(--ink-faint);">Змін балів ще не було</div>`;
+  return log.map(e => {
+    const plus = e.d > 0;
+    const t = new Date(e.t || 0);
+    const hh = String(t.getHours()).padStart(2,'0'), mm = String(t.getMinutes()).padStart(2,'0');
+    return `<div class="score-log-row">
+      <span class="score-log-delta ${plus ? 'plus' : e.d < 0 ? 'minus' : ''}">${plus ? '+' : ''}${e.d}</span>
+      <span class="score-log-why">${esc(e.why || '')}</span>
+      <span class="score-log-time">${hh}:${mm}</span>
+    </div>`;
+  }).join('');
+}
+
 // ============== MANUAL SCORE EDIT (host only) ==============
 async function applyScoreDelta(delta){
   if (!state.isHost || !state.editingScorePlayerId) return;
@@ -5956,9 +6038,10 @@ async function applyScoreDelta(delta){
   const next = cur + delta;
   // Optimistic local update + incremental DOM update (no full render → no flicker)
   r.players[pid].score = next;
+  r.players[pid].scoreLog = addScoreLog(r.players[pid], delta, '✏ ведучий вручну');
   updateScoreModalOnly(next);
   // Persist in the background
-  update(ref(db, `rooms/${state.code}/players/${pid}`), { score: next }).catch(e => console.error('[score]', e));
+  update(ref(db, `rooms/${state.code}/players/${pid}`), { score: next, scoreLog: r.players[pid].scoreLog }).catch(e => console.error('[score]', e));
 }
 
 async function applyScoreExact(){
@@ -5969,15 +6052,23 @@ async function applyScoreExact(){
   if (isNaN(v)) return;
   const pid = state.editingScorePlayerId;
   const r = state.room;
-  if (r && r.players && r.players[pid]) r.players[pid].score = v;
+  let logNow = null;
+  if (r && r.players && r.players[pid]) {
+    const d = v - (r.players[pid].score || 0);
+    r.players[pid].score = v;
+    if (d !== 0) { logNow = addScoreLog(r.players[pid], d, '✏ ведучий вручну'); r.players[pid].scoreLog = logNow; }
+  }
   state.scoreEditInputValue = '';
   updateScoreModalOnly(v);
-  update(ref(db, `rooms/${state.code}/players/${pid}`), { score: v }).catch(e => console.error('[score]', e));
+  update(ref(db, `rooms/${state.code}/players/${pid}`), logNow ? { score: v, scoreLog: logNow } : { score: v }).catch(e => console.error('[score]', e));
 }
 
 // Update only the score number shown in the open edit modal — avoids a full
 // re-render (which causes a visible flicker) while the host taps +/- buttons.
 function updateScoreModalOnly(next){
+  const lst = document.getElementById('score-log-list');
+  const pp = state.room?.players?.[state.editingScorePlayerId];
+  if (lst && pp) lst.innerHTML = renderScoreLog(pp);
   const el = document.getElementById('modal-score-value');
   if (el) {
     el.textContent = (next > 0 ? '+' : '') + next;

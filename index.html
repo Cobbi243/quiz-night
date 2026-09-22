@@ -933,6 +933,31 @@ html, body {
 }
 .bid-quick-row .btn { flex: 1 1 auto; min-width: 56px; }
 
+/* Score history in the host's player modal */
+.score-log {
+  margin: 12px 0 4px; padding: 10px 12px;
+  background: var(--soft); border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.score-log-title {
+  font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase;
+  color: var(--ink-dim); margin-bottom: 6px;
+}
+.score-log-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 4px 0; font-size: 13px;
+  border-top: 1px dashed var(--line);
+}
+.score-log-row:first-child { border-top: none; }
+.score-log-delta {
+  font-family: var(--font-display); font-weight: 800;
+  min-width: 58px; text-align: right; white-space: nowrap;
+}
+.score-log-delta.plus { color: #4f7a2c; }
+.score-log-delta.minus { color: var(--accent); }
+.score-log-why { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.score-log-time { font-size: 11px; color: var(--ink-faint); white-space: nowrap; }
+
 /* Stat tiles — numbers scale down instead of spilling out of the card */
 .stat-row {
   display: flex; flex-wrap: wrap; gap: 10px;
@@ -1407,6 +1432,6 @@ html, body {
 </div>
 <div id="overlay-root"></div>
 <script src="https://www.youtube.com/iframe_api"></script>
-<script type="module" src="app.js?v=202609170700"></script>
+<script type="module" src="app.js?v=202609180900"></script>
 </body>
 </html>
