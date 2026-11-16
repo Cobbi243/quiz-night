@@ -89,8 +89,15 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.07';
+const APP_VERSION = '3.08';
 const CHANGELOG = [
+  { v: '3.08', date: '16.11.2026', changes: [
+    'Список «Хто швидше»: коли кілька гравців тиснуть базер майже одночасно, збоку на кілька секунд видно хто і на скільки відстав',
+    'Історія балів: кнопка ↩ біля запису скасовує цю зміну — не треба вписувати цифру вручну',
+    'Хардкор: після раннього натискання пробіл знову спрацьовує, щойно мине 1 секунда штрафу',
+    'Виправлено: нове питання інколи одразу показувало відповідь і лишалося на дошці',
+    'Базер і кнопки ведучого реагують швидше на паках з фото, аудіо та відео',
+  ]},
   { v: '3.07', date: '18.09.2026', changes: [
     'Історія балів: клік по гравцю показує 5 останніх нарахувань і за що саме',
     'Повторний вхід з того самого браузера більше не створює дубль гравця',
@@ -691,6 +698,28 @@ async function getRoom(code){
     const snap = await get(ref(db, `rooms/${code}`));
     return snap.exists() ? snap.val() : null;
   } catch (e) { console.error('getRoom', e); return null; }
+}
+// Fresh copy of the small, fast-changing room fields merged over the local room.
+// The full room contains the whole pack (images/audio/video as base64 — often
+// several MB), so re-downloading it for every buzz/timeout took seconds. During
+// that delay the game moved on and the late write landed on the NEXT question.
+const LIGHT_FIELDS = ['status','questionState','currentCell','attemptedBy','buzzedPlayer',
+  'buzzPhaseDeadline','answerPhaseDeadline','countdownDeadline','phaseStartedAt','buzzPhaseRemainingMs',
+  'ddBid','ddPlayer','players','teamScores','gameStats','revealAnswer','buzzLog'];
+async function getRoomLight(){
+  const code = state.code;
+  if (!db || !code || !state.room) return null;
+  try {
+    const snaps = await Promise.all(LIGHT_FIELDS.map(f => get(ref(db, `rooms/${code}/${f}`))));
+    if (state.code !== code || !state.room) return null;
+    const out = { ...state.room };
+    LIGHT_FIELDS.forEach((f, i) => { out[f] = snaps[i].exists() ? snaps[i].val() : null; });
+    return out;
+  } catch (e) { console.error('getRoomLight', e); return null; }
+}
+function sameCell(a, b){
+  const x = a && a.currentCell, y = b && b.currentCell;
+  return !!x && !!y && x.ci === y.ci && x.qi === y.qi;
 }
 async function setRoomFull(code, room){
   if (!db) return false;
@@ -3986,6 +4015,7 @@ async function handleAction(e){
     case 'resync': await resyncRoom(); break;
     case 'judge': await judge(el.dataset.correct); break;
     case 'reveal-answer': await revealAnswer(); break;
+    case 'undo-score-log': await undoScoreLog(el.dataset.t); break;
     case 'close-question': await closeQuestion(); break;
     case 'back-to-board': await backToBoard(); break;
     case 'end-game': await endGame(); break;
@@ -4726,6 +4756,7 @@ async function pickCell(ci, qi){
     countdownDeadline: null,
     revealAnswer: false,
     phaseStartedAt: now,
+    buzzLog: null,
     status: 'question',
     // Clear any leftover media state from the previous question, otherwise the
     // next one inherits "already playing" and skips its cover / start request.
@@ -4766,8 +4797,9 @@ async function pickCell(ci, qi){
 
 // Called by host when countdown finishes — opens the buzzer
 async function openBuzzAfterCountdown(){
-  const fresh = await getRoom(state.code);
+  const fresh = await getRoomLight();
   if (!fresh) return;
+  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
   if (fresh.questionState !== 'countdown') return;
   if (fresh.countdownDeadline && serverNow() < fresh.countdownDeadline) return;
   if (fresh.phaseStartedAt && serverNow() - fresh.phaseStartedAt < 800) return;
@@ -5405,15 +5437,22 @@ async function buzz(){
   // someone who waits for the buzzer can beat a spammer to it.
   if (r.antiSpamConfig) {
     const now0 = Date.now();
-    if (state.lastBuzzAttempt && (now0 - state.lastBuzzAttempt) < 1000) {
-      // Still cooling down — ignore + extend lockout (mashing hurts you)
-      state.buzzCooldownUntil = state.lastBuzzAttempt + 1000;
+    if (state.buzzCooldownUntil && now0 < state.buzzCooldownUntil) {
+      // Still cooling down — this press is ignored. The lockout is a fixed 1s
+      // from the press that caused it; it is NOT extended by further presses
+      // (extending it meant that tapping Space kept the buzzer locked forever).
       showBuzzCooldownHint();
-      state.lastBuzzAttempt = now0;
       return;
     }
     state.lastBuzzAttempt = now0;
     state.buzzCooldownUntil = now0 + 1000;
+  }
+
+  // Someone else just won the buzzer — still note our press so everyone can see
+  // how close the race was.
+  if (r.questionState === 'answering' && r.buzzedPlayer && r.buzzedPlayer !== state.myId) {
+    logBuzzPress(r);
+    return;
   }
 
   // Buzzer must be open to actually register the buzz. If it's not open yet
@@ -5421,9 +5460,10 @@ async function buzz(){
   // nothing is registered — the player simply wasted their press.
   if (r.questionState !== 'buzzing') return;
   if (r.buzzedPlayer) return;
+  logBuzzPress(r);
 
   // Work from fresh DB state to avoid stale local issues
-  const fresh = await getRoom(state.code);
+  const fresh = await getRoomLight();
   if (!fresh) return;
   if (fresh.status !== 'question') return;
   if (fresh.questionState !== 'buzzing') return;
@@ -5464,6 +5504,60 @@ async function buzz(){
   });
 }
 
+// Records the moment this player pressed the buzzer (server time), for the
+// "who was faster" list. One entry per player per buzz round.
+const BUZZ_LATE_WINDOW_MS = 3000;
+const BUZZ_ORDER_SHOW_MS = 7000;
+function logBuzzPress(r){
+  try {
+    if (!state.myId || !state.code || state.isHost) return;
+    const log = r.buzzLog || {};
+    if (log[state.myId]) return;
+    const now = serverNow();
+    const times = Object.values(log).filter(t => typeof t === 'number');
+    if (times.length && now - Math.min(...times) > BUZZ_LATE_WINDOW_MS) return;
+    r.buzzLog = { ...log, [state.myId]: now };
+    update(ref(db, `rooms/${state.code}/buzzLog`), { [state.myId]: now }).catch(() => {});
+  } catch (_) {}
+}
+
+// Small side list: who pressed and how much later than the winner. Lives outside
+// #app and is driven by the tick, so it never causes a re-render.
+function updateBuzzOrderUI(){
+  const r = state.room;
+  let box = document.getElementById('buzz-order');
+  let rows = [];
+  if (r && r.status === 'question' && r.buzzedPlayer && r.buzzLog) {
+    rows = Object.entries(r.buzzLog).filter(([, t]) => typeof t === 'number').map(([id, t]) => ({ id, t }));
+    if (rows.length < 2 || serverNow() - Math.min(...rows.map(x => x.t)) > BUZZ_ORDER_SHOW_MS) rows = [];
+  }
+  if (!rows.length) {
+    if (box) box.remove();
+    state.buzzOrderSig = '';
+    return;
+  }
+  const win = r.buzzedPlayer;
+  rows.sort((a, b) => (a.id === win ? -1 : b.id === win ? 1 : a.t - b.t));
+  const base = rows[0].t;
+  const sig = rows.map(x => x.id + ':' + x.t).join('|');
+  if (box && sig === state.buzzOrderSig) return;
+  state.buzzOrderSig = sig;
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'buzz-order';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = `<div class="buzz-order-title">Хто швидше</div>` + rows.map((x, i) => {
+    const p = r.players && r.players[x.id];
+    const diff = Math.max(0, x.t - base) / 1000;
+    return `<div class="buzz-order-row ${i === 0 ? 'first' : ''}">
+      <span class="buzz-order-pos">${i + 1}</span>
+      <span class="buzz-order-name">${p ? esc(p.name) : '???'}</span>
+      <span class="buzz-order-diff">${i === 0 ? '⚡' : '+' + diff.toFixed(2) + ' с'}</span>
+    </div>`;
+  }).join('');
+}
+
 // Briefly flash the buzz button red to signal cooldown
 function showBuzzCooldownHint(){
   const btn = document.querySelector('.buzz-btn');
@@ -5472,11 +5566,18 @@ function showBuzzCooldownHint(){
   setTimeout(() => { const b = document.querySelector('.buzz-btn'); if (b) b.classList.remove('cooldown'); }, 600);
 }
 
+let judgeBusy = false;
 async function judge(correctStr){
   if (!state.isHost) return;
+  if (judgeBusy) return;          // a double click must not judge twice
+  judgeBusy = true;
+  try { await judgeInner(correctStr); } finally { judgeBusy = false; }
+}
+async function judgeInner(correctStr){
   // Read fresh state so buzzPhaseRemainingMs / attemptedBy are accurate
-  const r = await getRoom(state.code);
+  const r = await getRoomLight();
   if (!r || !r.currentCell) return;
+  if (r.status !== 'question' || !sameCell(r, state.room)) return;
   if (r.questionState !== 'dd_answer' && !r.buzzedPlayer) return;
   const {ci, qi} = r.currentCell;
   const q = r.pack.categories[ci].questions[qi];
@@ -5514,7 +5615,7 @@ async function judge(correctStr){
       patch.teamScores = teamScores;
     }
     if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) + stake,
-      scoreLog: addScoreLog(players[scorerId], stake, `✓ ${isDD ? '🎲 ' : ''}${qLabel}`) };
+      scoreLog: addScoreLog(players[scorerId], stake, `✓ ${isDD ? '🎲 ' : ''}${qLabel}`, teamMode && myTeam) };
     patch[`usedCells/${ci}-${qi}`] = true;
     patch.currentPicker = scorerId || buzzedId;
     if (scorerId) {
@@ -5543,7 +5644,7 @@ async function judge(correctStr){
       patch.teamScores = teamScores;
     }
     if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) - stake,
-      scoreLog: addScoreLog(players[scorerId], -stake, `✗ ${isDD ? '🎲 ' : ''}${qLabel}`) };
+      scoreLog: addScoreLog(players[scorerId], -stake, `✗ ${isDD ? '🎲 ' : ''}${qLabel}`, teamMode && myTeam) };
     if (scorerId) {
       patch[`gameStats/${scorerId}/wrong`] = ((r.gameStats?.[scorerId]?.wrong) || 0) + 1;
       patch[`gameStats/${scorerId}/lost`] = ((r.gameStats?.[scorerId]?.lost) || 0) + stake;
@@ -5603,14 +5704,17 @@ async function judge(correctStr){
     }
   }
   patch.players = players;
+  patch.buzzLog = null;
   await update(ref(db, `rooms/${state.code}`), patch);
 }
 
 // Called when a timer expires. Any client can trigger this; we check
 // state freshness before applying changes to avoid double-firing.
 async function timeoutBuzzPhase(){
-  const fresh = await getRoom(state.code);
+  const fresh = await getRoomLight();
   if (!fresh) return;
+  // The question we were timing must still be the one on screen
+  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
   // Only fire if we're still in buzzing and deadline has passed
   if (fresh.questionState !== 'buzzing') return;
   if (!fresh.buzzPhaseDeadline || serverNow() < fresh.buzzPhaseDeadline) return;
@@ -5635,8 +5739,9 @@ async function timeoutBuzzPhase(){
 }
 
 async function timeoutAnswerPhase(){
-  const fresh = await getRoom(state.code);
+  const fresh = await getRoomLight();
   if (!fresh) return;
+  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
   const ddPhase = (fresh.questionState === 'dd_answer');
   if (fresh.questionState !== 'answering' && !ddPhase) return;
   if (!fresh.answerPhaseDeadline || serverNow() < fresh.answerPhaseDeadline) return;
@@ -5650,7 +5755,7 @@ async function timeoutAnswerPhase(){
     const sid = fresh.ddPlayer;
     const tScoresDD = { ...(fresh.teamScores || {}) };
     if (sid && pl[sid]) pl[sid] = { ...pl[sid], score: (pl[sid].score||0) - bet,
-      scoreLog: addScoreLog(pl[sid], -bet, '⏱ 🎲 час вийшов') };
+      scoreLog: addScoreLog(pl[sid], -bet, '⏱ 🎲 час вийшов', isTeamMode(fresh) && pl[sid].teamId) };
     if (isTeamMode(fresh)) {
       const t = pl[sid]?.teamId;
       if (t) tScoresDD[t] = (tScoresDD[t] || 0) - bet;
@@ -5675,7 +5780,7 @@ async function timeoutAnswerPhase(){
   const buzzedId = fresh.buzzedPlayer;
   const players = { ...fresh.players };
   players[buzzedId] = { ...players[buzzedId], score: (players[buzzedId].score||0) - q.value,
-    scoreLog: addScoreLog(players[buzzedId], -q.value, `⏱ час вийшов · ${q.value}`) };
+    scoreLog: addScoreLog(players[buzzedId], -q.value, `⏱ час вийшов · ${q.value}`, isTeamMode(fresh) && players[buzzedId].teamId) };
   const newAttempted = [...(fresh.attemptedBy||[]), buzzedId];
   // Team mode: deduct from the team and count attempts per team
   const tMode = isTeamMode(fresh);
@@ -5703,6 +5808,7 @@ async function timeoutAnswerPhase(){
       players,
       ...(tMode ? { teamScores: tScores } : {}),
       attemptedBy: newAttempted,
+      buzzLog: null,
       [`usedCells/${ci}-${qi}`]: true,
       buzzedPlayer: null,
       questionState: 'closed',
@@ -5717,6 +5823,7 @@ async function timeoutAnswerPhase(){
       players,
       ...(tMode ? { teamScores: tScores } : {}),
       attemptedBy: newAttempted,
+      buzzLog: null,
       buzzedPlayer: null,
       questionState: 'buzzing',
       buzzPhaseDeadline: serverNow() + remaining,
@@ -5747,7 +5854,7 @@ async function closeQuestion(){
   if (!state.isHost) return;
   await update(ref(db, `rooms/${state.code}`), {
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
-    questionState: null, revealAnswer: false, status: 'board',
+    questionState: null, revealAnswer: false, status: 'board', buzzLog: null,
     buzzPhaseDeadline: null, answerPhaseDeadline: null, buzzPhaseRemainingMs: null,
   });
 }
@@ -5760,7 +5867,7 @@ async function backToBoard(){
   const isRoundDone = Object.keys(r.usedCells || {}).length >= totalCells;
   const patch = {
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
-    questionState: null, revealAnswer: false,
+    questionState: null, revealAnswer: false, buzzLog: null,
     status: isRoundDone ? 'round_done' : 'board',
     buzzPhaseDeadline: null, answerPhaseDeadline: null, buzzPhaseRemainingMs: null,
   };
@@ -6008,10 +6115,42 @@ function scoreLogOf(p){
   if (!l) return [];
   return Array.isArray(l) ? l.filter(Boolean) : Object.values(l).filter(Boolean);
 }
-function addScoreLog(p, delta, why){
+// `team` = the change was also applied to the player's team score (so undoing
+// it has to give the points back to the team too).
+function addScoreLog(p, delta, why, team){
   const log = scoreLogOf(p).slice(-(SCORE_LOG_SIZE - 1));
-  log.push({ d: delta, why: why || '', t: Date.now() });
+  const e = { d: delta, why: why || '', t: Date.now() };
+  if (team) e.tm = 1;
+  log.push(e);
   return log;
+}
+// Reverses one history entry: gives the points back and removes the entry.
+async function undoScoreLog(t){
+  if (!state.isHost || !state.editingScorePlayerId) return;
+  const r = state.room;
+  const pid = state.editingScorePlayerId;
+  const p = r && r.players && r.players[pid];
+  if (!p) return;
+  const log = scoreLogOf(p);
+  const i = log.findIndex(e => String(e.t) === String(t));
+  if (i < 0) return;
+  const e = log[i];
+  const d = Number(e.d) || 0;
+  const next = (p.score || 0) - d;
+  const newLog = log.filter((_, k) => k !== i);
+  p.score = next;
+  p.scoreLog = newLog;
+  const patch = {
+    [`players/${pid}/score`]: next,
+    [`players/${pid}/scoreLog`]: newLog.length ? newLog : null,
+  };
+  if (e.tm && isTeamMode(r) && p.teamId) {
+    const ts = ((r.teamScores && r.teamScores[p.teamId]) || 0) - d;
+    r.teamScores = { ...(r.teamScores || {}), [p.teamId]: ts };
+    patch[`teamScores/${p.teamId}`] = ts;
+  }
+  updateScoreModalOnly(next);
+  update(ref(db, `rooms/${state.code}`), patch).catch(err => console.error('[undo score]', err));
 }
 function renderScoreLog(p){
   const log = scoreLogOf(p).slice().reverse();
@@ -6024,6 +6163,7 @@ function renderScoreLog(p){
       <span class="score-log-delta ${plus ? 'plus' : e.d < 0 ? 'minus' : ''}">${plus ? '+' : ''}${e.d}</span>
       <span class="score-log-why">${esc(e.why || '')}</span>
       <span class="score-log-time">${hh}:${mm}</span>
+      <button class="score-log-undo" data-action="undo-score-log" data-t="${e.t}" title="Скасувати цю зміну">↩</button>
     </div>`;
   }).join('');
 }
@@ -6068,7 +6208,10 @@ async function applyScoreExact(){
 function updateScoreModalOnly(next){
   const lst = document.getElementById('score-log-list');
   const pp = state.room?.players?.[state.editingScorePlayerId];
-  if (lst && pp) lst.innerHTML = renderScoreLog(pp);
+  if (lst && pp) {
+    lst.innerHTML = renderScoreLog(pp);
+    lst.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', handleAction));
+  }
   const el = document.getElementById('modal-score-value');
   if (el) {
     el.textContent = (next > 0 ? '+' : '') + next;
@@ -6216,6 +6359,9 @@ init();
 // ============== KEYBOARD: spacebar to buzz ==============
 document.addEventListener('keydown', (e) => {
   if (e.code !== 'Space' && e.key !== ' ') return;
+  // Holding the key makes the browser fire it ~30 times a second. Those repeats
+  // are not real presses (and in hardcore mode they kept the buzzer locked).
+  if (e.repeat) { if (state.room) e.preventDefault(); return; }
   // Space scrolls the page by default; block that whenever we're in a room and
   // the focus isn't in a text field.
   {
@@ -6240,11 +6386,14 @@ document.addEventListener('keydown', (e) => {
   if (!r) return;
   if (state.isHost) return;
   if (r.status !== 'question') return;
-  if ((r.attemptedBy||[]).includes(state.myId)) return;
+  if (hasAttempted(r, state.myId)) return;
   // In anti-spam mode, presses during reading/countdown also count (and get
   // penalised) — that's the whole point. buzz() handles the logic.
   const open = r.questionState === 'buzzing';
   const earlyPhase = r.questionState === 'reading' || r.questionState === 'countdown';
+  // Just lost the race — the press is still recorded for the "who was faster" list
+  const lateRace = r.questionState === 'answering' && r.buzzedPlayer && r.buzzedPlayer !== state.myId;
+  if (lateRace) { e.preventDefault(); buzz(); return; }
   if (open || (r.antiSpamConfig && earlyPhase)) {
     if (r.buzzedPlayer) return;
     e.preventDefault();
@@ -6321,8 +6470,19 @@ function updateTimerOnly(){
   if (fillEl) fillEl.style.width = pct + '%';
 }
 
+// Only one timeout handler may run at a time. Without this the 250ms tick
+// started a new one every tick until the first finished, and the stragglers
+// could land after the host had already opened the next question.
+let timeoutBusy = false;
+async function runTimeout(fn){
+  if (timeoutBusy) return;
+  timeoutBusy = true;
+  try { await fn(); } catch (e) { console.error('[timeout]', e); } finally { timeoutBusy = false; }
+}
+
 setInterval(() => {
   const r = state.room;
+  updateBuzzOrderUI();
   if (!r) return;
   syncAudioPlayback();
   syncVideoPlayback();
@@ -6340,26 +6500,26 @@ setInterval(() => {
     if (r.questionState === 'dd_bid') return;
     if (r.questionState === 'countdown') {
       if (r.countdownDeadline && now >= r.countdownDeadline + BUF) {
-        if (state.isHost || (state.clockSynced && now >= r.countdownDeadline + GRACE)) openBuzzAfterCountdown();
+        if (state.isHost || (state.clockSynced && now >= r.countdownDeadline + GRACE)) runTimeout(openBuzzAfterCountdown);
       } else {
         updateTimerOnly();
       }
     } else if (r.questionState === 'buzzing') {
       if (r.buzzPhaseDeadline && now >= r.buzzPhaseDeadline + BUF) {
-        if (state.isHost || (state.clockSynced && now >= r.buzzPhaseDeadline + GRACE)) timeoutBuzzPhase();
+        if (state.isHost || (state.clockSynced && now >= r.buzzPhaseDeadline + GRACE)) runTimeout(timeoutBuzzPhase);
       } else {
         updateTimerOnly();
       }
     } else if (r.questionState === 'answering' || r.questionState === 'dd_answer') {
       if (r.answerPhaseDeadline && now >= r.answerPhaseDeadline + BUF) {
-        if (state.isHost || (state.clockSynced && now >= r.answerPhaseDeadline + GRACE)) timeoutAnswerPhase();
+        if (state.isHost || (state.clockSynced && now >= r.answerPhaseDeadline + GRACE)) runTimeout(timeoutAnswerPhase);
       } else {
         updateTimerOnly();
       }
     }
   } else if (r.status === 'final_answer') {
     if (r.finalPhaseDeadline && now >= r.finalPhaseDeadline + BUF) {
-      if (state.isHost || (state.clockSynced && now >= r.finalPhaseDeadline + GRACE)) timeoutFinalPhase();
+      if (state.isHost || (state.clockSynced && now >= r.finalPhaseDeadline + GRACE)) runTimeout(timeoutFinalPhase);
     } else {
       updateTimerOnly();
     }
