@@ -89,8 +89,11 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.09';
+const APP_VERSION = '3.10';
 const CHANGELOG = [
+  { v: '3.10', date: '15.12.2026', changes: [
+    'Виправлено: вікно «Що нового» (і інші вікна) не закривалось — доводилось перезавантажувати сторінку',
+  ]},
   { v: '3.09', date: '25.11.2026', changes: [
     'Виправлено: відповідь сама відкривалась на новому питанні, а воно лишалось на дошці — запізнілі дії з чиєїсь вкладки чи телефона, що відставали або були офлайн, тепер відкидаються',
     'Виправлено: таймер стрибав назад (з 1 до 29 сек), якщо базер натиснули в останню мить',
@@ -1511,7 +1514,12 @@ function render(force){
   });
 
   // Same screen as already drawn → leave the DOM alone (no flash at all)
-  if (!state.lastAppHtmlDirty && html === state.lastAppHtml && appEl.firstChild) return;
+  if (!state.lastAppHtmlDirty && html === state.lastAppHtml && appEl.firstChild) {
+    // The overlay (modals, chat) may have been rebuilt above — its buttons
+    // still need their click handlers.
+    attachListeners();
+    return;
+  }
   appEl.innerHTML = html;
   state.lastAppHtml = html;
   state.lastAppHtmlDirty = false;
