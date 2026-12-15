@@ -89,8 +89,15 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.08';
+const APP_VERSION = '3.09';
 const CHANGELOG = [
+  { v: '3.09', date: '25.11.2026', changes: [
+    'Виправлено: відповідь сама відкривалась на новому питанні, а воно лишалось на дошці — запізнілі дії з чиєїсь вкладки чи телефона, що відставали або були офлайн, тепер відкидаються',
+    'Виправлено: таймер стрибав назад (з 1 до 29 сек), якщо базер натиснули в останню мить',
+    'Виправлено: бали могли зніматись двічі або самі, коли збігались вердикт ведучого і кінець таймера',
+    'Коли час на відповідь вийшов, бали більше не знімаються автоматично — вирішує ведучий',
+    'Сторінка більше не перемальовується без потреби — менше блимання',
+  ]},
   { v: '3.08', date: '16.11.2026', changes: [
     'Список «Хто швидше»: коли кілька гравців тиснуть базер майже одночасно, збоку на кілька секунд видно хто і на скільки відстав',
     'Історія балів: кнопка ↩ біля запису скасовує цю зміну — не треба вписувати цифру вручну',
@@ -699,27 +706,33 @@ async function getRoom(code){
     return snap.exists() ? snap.val() : null;
   } catch (e) { console.error('getRoom', e); return null; }
 }
-// Fresh copy of the small, fast-changing room fields merged over the local room.
-// The full room contains the whole pack (images/audio/video as base64 — often
-// several MB), so re-downloading it for every buzz/timeout took seconds. During
-// that delay the game moved on and the late write landed on the NEXT question.
-const LIGHT_FIELDS = ['status','questionState','currentCell','attemptedBy','buzzedPlayer',
-  'buzzPhaseDeadline','answerPhaseDeadline','countdownDeadline','phaseStartedAt','buzzPhaseRemainingMs',
-  'ddBid','ddPlayer','players','teamScores','gameStats','revealAnswer','buzzLog'];
-async function getRoomLight(){
+// ============== PHASE GUARD ==============
+// Every change of the question's phase (new question, buzzer opened, someone
+// buzzed, verdict, time out, back to board…) first swaps rooms/{code}/phaseId
+// in a transaction: it only succeeds if nobody changed the phase since this
+// client last saw it. A write that comes from an old screen — a laggy phone, a
+// write queued while offline and sent minutes later, a double click — finds a
+// different phaseId and is dropped instead of closing the NEXT question or
+// taking points a second time.
+function newPhaseId(){ return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
+async function phaseWrite(expected, patch){
   const code = state.code;
-  if (!db || !code || !state.room) return null;
+  if (!db || !code) return false;
+  const next = newPhaseId();
+  const want = expected || null;
+  let res;
   try {
-    const snaps = await Promise.all(LIGHT_FIELDS.map(f => get(ref(db, `rooms/${code}/${f}`))));
-    if (state.code !== code || !state.room) return null;
-    const out = { ...state.room };
-    LIGHT_FIELDS.forEach((f, i) => { out[f] = snaps[i].exists() ? snaps[i].val() : null; });
-    return out;
-  } catch (e) { console.error('getRoomLight', e); return null; }
-}
-function sameCell(a, b){
-  const x = a && a.currentCell, y = b && b.currentCell;
-  return !!x && !!y && x.ci === y.ci && x.qi === y.qi;
+    res = await runTransaction(ref(db, `rooms/${code}/phaseId`),
+      (cur) => ((cur || null) === want ? next : undefined),
+      { applyLocally: false });
+  } catch (e) { console.error('[phase]', e); return false; }
+  if (!res || !res.committed || res.snapshot.val() !== next) return false;
+  if (state.code !== code) return false;
+  if (patch && Object.keys(patch).length) {
+    try { await update(ref(db, `rooms/${code}`), patch); }
+    catch (e) { console.error('[phase write]', e); return false; }
+  }
+  return true;
 }
 async function setRoomFull(code, room){
   if (!db) return false;
@@ -1311,6 +1324,10 @@ function computeHash(){
   });
 }
 
+function stripTimer(h){
+  return h.replace(/(id="timer-sec"[^>]*>)[^<]*/g, '$1').replace(/(id="timer-fill"[^>]*style="[^"]*?)width:\s*[\d.]+%/g, '$1');
+}
+
 function render(force){
   const newHash = computeHash();
   if (!force && newHash === state.lastRenderHash) return;
@@ -1384,12 +1401,14 @@ function render(force){
   }
   if (state.showRanking) {
     appEl.innerHTML = viewRanking();
+    state.lastAppHtmlDirty = true;
     attachListeners();
     return;
   }
 
   if (state.showStats) {
     appEl.innerHTML = viewStats();
+    state.lastAppHtmlDirty = true;
     attachListeners();
     return;
   }
@@ -1410,7 +1429,7 @@ function render(force){
   if (state.room && state.code) overlay += viewChatWidget();
 
   const overlayEl = document.getElementById('overlay-root');
-  if (overlayEl && overlayEl.innerHTML !== overlay) {
+  if (overlayEl && (state.lastOverlayHtml !== overlay || !overlayEl.firstChild)) {
     // While the chat is open, only refresh its message list. Rewriting the whole
     // overlay would recreate the input on every message and flicker the page.
     const liveChat = overlayEl.querySelector('.chat-panel');
@@ -1432,6 +1451,7 @@ function render(force){
     }
 
     overlayEl.innerHTML = overlay;
+    state.lastOverlayHtml = overlay;
   }
 
   // While a question is on screen, only refresh the parts that change. Rewriting
@@ -1449,6 +1469,7 @@ function render(force){
       const typingInside = a && focused && a.contains(focused)
         && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA');
       if (a && b && !typingInside && a.innerHTML !== b.innerHTML) a.innerHTML = b.innerHTML;
+      state.lastAppHtmlDirty = true;
       attachListeners();
       return;
     }
@@ -1460,15 +1481,22 @@ function render(force){
     tmp.innerHTML = html;
     const nextScreen = tmp.querySelector('.question-screen');
     if (nextScreen && nextScreen.getAttribute('data-stage-key') === liveScreen.getAttribute('data-stage-key')) {
+      state.lastSwap = state.lastSwap || {};
       const swap = (sel) => {
         const a = liveScreen.querySelector(sel), b = nextScreen.querySelector(sel);
-        if (a && b && a.innerHTML !== b.innerHTML) a.innerHTML = b.innerHTML;
+        if (!a || !b) return;
+        const nb = stripTimer(b.innerHTML);
+        if (state.lastSwap[sel] === nb) return;
+        state.lastSwap[sel] = nb;
+        a.innerHTML = b.innerHTML;
+        updateTimerOnly();
       };
       swap('.qs-controls');
       swap('.qs-topbar');
       // Media status bits sit inside the stage — update them without touching
       // the <audio>/<video>/<iframe> elements themselves.
       updateMediaStatusUI();
+      state.lastAppHtmlDirty = true;
       attachListeners();
       return;
     }
@@ -1482,7 +1510,12 @@ function render(force){
     if (node && node.scrollTop > 0) innerScrolls[sel] = node.scrollTop;
   });
 
+  // Same screen as already drawn → leave the DOM alone (no flash at all)
+  if (!state.lastAppHtmlDirty && html === state.lastAppHtml && appEl.firstChild) return;
   appEl.innerHTML = html;
+  state.lastAppHtml = html;
+  state.lastAppHtmlDirty = false;
+  state.lastSwap = {};
   attachListeners();
 
   const restore = () => {
@@ -4669,6 +4702,7 @@ async function startGame(pack){
   const patch = {
     pack: cleanPack,
     status: 'board',
+    phaseId: newPhaseId(),
     usedCells: {},
     currentCell: null,
     buzzedPlayer: null,
@@ -4747,6 +4781,7 @@ async function pickCell(ci, qi){
   const now = serverNow();
   const mode = r.buzzModeConfig || (r.manualBuzzConfig ? 'manual' : 'instant');
   const isDD = !!(r.dailyDoubles && r.dailyDoubles[`${ci}-${qi}`]);
+  const expected = r.phaseId || null;
   const patch = {
     currentCell: {ci, qi},
     buzzedPlayer: null,
@@ -4774,7 +4809,7 @@ async function pickCell(ci, qi){
     patch.answerPhaseDeadline = null;
     patch.countdownDeadline = null;
     patch.buzzPhaseRemainingMs = null;
-    await update(ref(db, `rooms/${state.code}`), patch);
+    await phaseWrite(expected, patch);
     return;
   }
   if (mode === 'manual') {
@@ -4792,21 +4827,20 @@ async function pickCell(ci, qi){
     patch.questionState = 'buzzing';
     patch.buzzPhaseDeadline = now + buzzSec(r) * 1000;
   }
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await phaseWrite(expected, patch);
 }
 
 // Called by host when countdown finishes — opens the buzzer
 async function openBuzzAfterCountdown(){
-  const fresh = await getRoomLight();
-  if (!fresh) return;
-  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
-  if (fresh.questionState !== 'countdown') return;
-  if (fresh.countdownDeadline && serverNow() < fresh.countdownDeadline) return;
-  if (fresh.phaseStartedAt && serverNow() - fresh.phaseStartedAt < 800) return;
+  const r = state.room;
+  if (!r || r.status !== 'question') return;
+  if (r.questionState !== 'countdown') return;
+  if (r.countdownDeadline && serverNow() < r.countdownDeadline) return;
+  if (r.phaseStartedAt && serverNow() - r.phaseStartedAt < 800) return;
   const now = serverNow();
-  await update(ref(db, `rooms/${state.code}`), {
+  await phaseWrite(r.phaseId, {
     questionState: 'buzzing',
-    buzzPhaseDeadline: now + buzzSec(fresh) * 1000,
+    buzzPhaseDeadline: now + buzzSec(r) * 1000,
     countdownDeadline: null,
     phaseStartedAt: now,
   });
@@ -5070,8 +5104,9 @@ function syncAudioPlayback(){
 async function openBuzz(){
   if (!state.isHost) return;
   const r = state.room;
+  if (!r || r.status !== 'question' || r.questionState !== 'reading') return;
   const now = serverNow();
-  await update(ref(db, `rooms/${state.code}`), {
+  await phaseWrite(r.phaseId, {
     questionState: 'buzzing',
     buzzPhaseDeadline: now + buzzSec(r) * 1000,
     phaseStartedAt: now,
@@ -5414,7 +5449,7 @@ async function submitDDBid(){
   const bid = state.ddBidLocal;
   if (!Number.isInteger(bid) || bid < 0 || bid > max) return;
   const now = serverNow();
-  await update(ref(db, `rooms/${state.code}`), {
+  await phaseWrite(r.phaseId, {
     ddBid: bid,
     ddBidSubmitted: true,
     questionState: 'dd_answer',                  // normal thinking time starts now
@@ -5462,45 +5497,23 @@ async function buzz(){
   if (r.buzzedPlayer) return;
   logBuzzPress(r);
 
-  // Work from fresh DB state to avoid stale local issues
-  const fresh = await getRoomLight();
-  if (!fresh) return;
-  if (fresh.status !== 'question') return;
-  if (fresh.questionState !== 'buzzing') return;
-  if (fresh.buzzedPlayer) return;
-  if (hasAttempted(fresh, state.myId)) return;
-  // NOTE: we deliberately do NOT reject based on Date.now() vs buzzPhaseDeadline.
-  // A player's local clock can be skewed minutes ahead, which would make every
-  // buzz look "expired" and silently block them. The host closes the question on
-  // timeout using its own clock; the player only needs the buzzer to be open.
+  // The phase guard makes this atomic: only the first press of this buzz round
+  // wins, and a press from a screen that is already out of date is dropped.
   const now = serverNow();
-  let remaining = buzzSec(fresh) * 1000;
-  if (fresh.buzzPhaseDeadline) {
-    const calc = fresh.buzzPhaseDeadline - now;
-    remaining = Math.max(1000, Math.min(buzzSec(fresh) * 1000, calc > 0 ? calc : buzzSec(fresh) * 1000));
+  const full = buzzSec(r) * 1000;
+  let remaining = full;
+  if (r.buzzPhaseDeadline) {
+    // Pressed in the last instant (or after the deadline, before the host's
+    // timeout landed): keep only what was left — never refill to the full time.
+    remaining = Math.max(1500, Math.min(full, r.buzzPhaseDeadline - now));
   }
-  // Atomically claim the buzzer: only the FIRST writer wins. Concurrent buzzes
-  // won't overwrite each other, so the wrong name never briefly appears.
-  const buzzedRef = ref(db, `rooms/${state.code}/buzzedPlayer`);
-  try {
-    const res = await runTransaction(buzzedRef, (cur) => {
-      if (cur) return; // someone already buzzed — abort, keep theirs
-      return state.myId;
-    }, { applyLocally: false });
-    if (!res.committed || res.snapshot.val() !== state.myId) return; // we didn't win
-  } catch (e) {
-    console.error('[buzz transaction]', e);
-    return;
-  }
-  // We won the buzzer — set the answering phase fields
-  await update(ref(db, `rooms/${state.code}/gameStats/${state.myId}`), {
-    buzzes: ((fresh.gameStats?.[state.myId]?.buzzes) || 0) + 1
-  }).catch(()=>{});
-  await update(ref(db, `rooms/${state.code}`), {
+  await phaseWrite(r.phaseId, {
+    buzzedPlayer: state.myId,
     questionState: 'answering',
     buzzPhaseRemainingMs: remaining,
-    answerPhaseDeadline: now + answerSec(fresh) * 1000,
+    answerPhaseDeadline: now + answerSec(r) * 1000,
     phaseStartedAt: now,
+    [`gameStats/${state.myId}/buzzes`]: ((r.gameStats?.[state.myId]?.buzzes) || 0) + 1,
   });
 }
 
@@ -5574,10 +5587,8 @@ async function judge(correctStr){
   try { await judgeInner(correctStr); } finally { judgeBusy = false; }
 }
 async function judgeInner(correctStr){
-  // Read fresh state so buzzPhaseRemainingMs / attemptedBy are accurate
-  const r = await getRoomLight();
-  if (!r || !r.currentCell) return;
-  if (r.status !== 'question' || !sameCell(r, state.room)) return;
+  const r = state.room;
+  if (!r || !r.currentCell || r.status !== 'question') return;
   if (r.questionState !== 'dd_answer' && !r.buzzedPlayer) return;
   const {ci, qi} = r.currentCell;
   const q = r.pack.categories[ci].questions[qi];
@@ -5612,7 +5623,7 @@ async function judgeInner(correctStr){
   if (correctStr === '1') {
     if (teamMode && myTeam) {
       teamScores[myTeam] = (teamScores[myTeam] || 0) + stake;
-      patch.teamScores = teamScores;
+      patch[`teamScores/${myTeam}`] = teamScores[myTeam];
     }
     if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) + stake,
       scoreLog: addScoreLog(players[scorerId], stake, `✓ ${isDD ? '🎲 ' : ''}${qLabel}`, teamMode && myTeam) };
@@ -5641,7 +5652,7 @@ async function judgeInner(correctStr){
   } else if (correctStr === '0') {
     if (teamMode && myTeam) {
       teamScores[myTeam] = (teamScores[myTeam] || 0) - stake;
-      patch.teamScores = teamScores;
+      patch[`teamScores/${myTeam}`] = teamScores[myTeam];
     }
     if (scorerId && players[scorerId]) players[scorerId] = { ...players[scorerId], score: (players[scorerId].score||0) - stake,
       scoreLog: addScoreLog(players[scorerId], -stake, `✗ ${isDD ? '🎲 ' : ''}${qLabel}`, teamMode && myTeam) };
@@ -5659,8 +5670,8 @@ async function judgeInner(correctStr){
       patch.buzzPhaseDeadline = null;
       patch.buzzPhaseRemainingMs = null;
       patch.answerPhaseDeadline = null;
-      patch.players = players;
-      await update(ref(db, `rooms/${state.code}`), patch);
+      writeScorer(patch, players, scorerId, r);
+      await phaseWrite(r.phaseId, patch);
       return;
     }
     const newAttempted = [...(r.attemptedBy||[]), buzzedId];
@@ -5703,26 +5714,30 @@ async function judgeInner(correctStr){
       patch.phaseStartedAt = serverNow();
     }
   }
-  patch.players = players;
+  writeScorer(patch, players, scorerId, r);
   patch.buzzLog = null;
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await phaseWrite(r.phaseId, patch);
+}
+
+// Writes only the scorer's own score + history (never the whole players list,
+// which could undo something another device changed at the same moment).
+function writeScorer(patch, players, pid, r){
+  if (!pid || !players[pid] || players[pid] === (r.players || {})[pid]) return;
+  patch[`players/${pid}/score`] = players[pid].score || 0;
+  patch[`players/${pid}/scoreLog`] = players[pid].scoreLog || null;
 }
 
 // Called when a timer expires. Any client can trigger this; we check
 // state freshness before applying changes to avoid double-firing.
 async function timeoutBuzzPhase(){
-  const fresh = await getRoomLight();
-  if (!fresh) return;
-  // The question we were timing must still be the one on screen
-  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
-  // Only fire if we're still in buzzing and deadline has passed
-  if (fresh.questionState !== 'buzzing') return;
-  if (!fresh.buzzPhaseDeadline || serverNow() < fresh.buzzPhaseDeadline) return;
+  const r = state.room;
+  if (!r || r.status !== 'question' || !r.currentCell) return;
+  if (r.questionState !== 'buzzing' || r.buzzedPlayer) return;
+  if (!r.buzzPhaseDeadline || serverNow() < r.buzzPhaseDeadline) return;
   // Never auto-close a question that just started (guards against clock races)
-  if (fresh.phaseStartedAt && serverNow() - fresh.phaseStartedAt < 1500) return;
-  if (!fresh.currentCell) return;
-  const {ci, qi} = fresh.currentCell;
-  const patch = {
+  if (r.phaseStartedAt && serverNow() - r.phaseStartedAt < 1500) return;
+  const {ci, qi} = r.currentCell;
+  await phaseWrite(r.phaseId, {
     [`usedCells/${ci}-${qi}`]: true,
     revealAnswer: true,
     questionState: 'closed',
@@ -5730,116 +5745,17 @@ async function timeoutBuzzPhase(){
     buzzPhaseDeadline: null,
     answerPhaseDeadline: null,
     buzzPhaseRemainingMs: null,
-  };
-  try {
-    await update(ref(db, `rooms/${state.code}`), patch);
-  } catch (e) {
-    console.error('[timeoutBuzzPhase] write failed (likely permissions):', e);
-  }
+    buzzLog: null,
+  });
 }
 
-async function timeoutAnswerPhase(){
-  const fresh = await getRoomLight();
-  if (!fresh) return;
-  if (fresh.status !== 'question' || !sameCell(fresh, state.room)) return;
-  const ddPhase = (fresh.questionState === 'dd_answer');
-  if (fresh.questionState !== 'answering' && !ddPhase) return;
-  if (!fresh.answerPhaseDeadline || serverNow() < fresh.answerPhaseDeadline) return;
-  if (fresh.phaseStartedAt && serverNow() - fresh.phaseStartedAt < 1500) return;
-
-  // Daily Double timeout = wrong answer, question closes immediately
-  if (ddPhase) {
-    const cell = fresh.currentCell; if (!cell) return;
-    const bet = typeof fresh.ddBid === 'number' ? fresh.ddBid : 0;
-    const pl = { ...fresh.players };
-    const sid = fresh.ddPlayer;
-    const tScoresDD = { ...(fresh.teamScores || {}) };
-    if (sid && pl[sid]) pl[sid] = { ...pl[sid], score: (pl[sid].score||0) - bet,
-      scoreLog: addScoreLog(pl[sid], -bet, '⏱ 🎲 час вийшов', isTeamMode(fresh) && pl[sid].teamId) };
-    if (isTeamMode(fresh)) {
-      const t = pl[sid]?.teamId;
-      if (t) tScoresDD[t] = (tScoresDD[t] || 0) - bet;
-    }
-    await update(ref(db, `rooms/${state.code}`), {
-      players: pl,
-      ...(isTeamMode(fresh) ? { teamScores: tScoresDD } : {}),
-      [`usedCells/${cell.ci}-${cell.qi}`]: true,
-      questionState: 'closed',
-      revealAnswer: true,
-      buzzedPlayer: null,
-      answerPhaseDeadline: null,
-      buzzPhaseDeadline: null,
-      buzzPhaseRemainingMs: null,
-    });
-    return;
-  }
-  if (!fresh.buzzedPlayer || !fresh.currentCell) return;
-  // Treat as wrong: deduct value, return to buzzing or close if all attempted
-  const {ci, qi} = fresh.currentCell;
-  const q = fresh.pack.categories[ci].questions[qi];
-  const buzzedId = fresh.buzzedPlayer;
-  const players = { ...fresh.players };
-  players[buzzedId] = { ...players[buzzedId], score: (players[buzzedId].score||0) - q.value,
-    scoreLog: addScoreLog(players[buzzedId], -q.value, `⏱ час вийшов · ${q.value}`, isTeamMode(fresh) && players[buzzedId].teamId) };
-  const newAttempted = [...(fresh.attemptedBy||[]), buzzedId];
-  // Team mode: deduct from the team and count attempts per team
-  const tMode = isTeamMode(fresh);
-  const tScores = { ...(fresh.teamScores || {}) };
-  const myTeam = players[buzzedId]?.teamId || null;
-  if (tMode && myTeam) tScores[myTeam] = (tScores[myTeam] || 0) - q.value;
-  let unitsTotal, unitsDone;
-  if (tMode) {
-    const n = fresh.teamCountConfig || 2;
-    unitsTotal = 0;
-    for (let i = 1; i <= n; i++) {
-      if (Object.values(fresh.players||{}).some(p => p.id !== fresh.hostId && p.teamId === i)) unitsTotal++;
-    }
-    unitsTotal = unitsTotal || 1;
-    const seen = new Set();
-    newAttempted.forEach(pid => { const t = players[pid]?.teamId; if (t) seen.add(t); });
-    unitsDone = seen.size;
-  } else {
-    unitsTotal = Object.values(fresh.players||{}).filter(p => p.id !== fresh.hostId).length;
-    unitsDone = newAttempted.length;
-  }
-
-  if (unitsDone >= unitsTotal) {
-    await update(ref(db, `rooms/${state.code}`), {
-      players,
-      ...(tMode ? { teamScores: tScores } : {}),
-      attemptedBy: newAttempted,
-      buzzLog: null,
-      [`usedCells/${ci}-${qi}`]: true,
-      buzzedPlayer: null,
-      questionState: 'closed',
-      revealAnswer: true,
-      buzzPhaseDeadline: null,
-      buzzPhaseRemainingMs: null,
-      answerPhaseDeadline: null,
-    });
-  } else {
-    const remaining = fresh.buzzPhaseRemainingMs || (buzzSec(fresh) * 1000);
-    await update(ref(db, `rooms/${state.code}`), {
-      players,
-      ...(tMode ? { teamScores: tScores } : {}),
-      attemptedBy: newAttempted,
-      buzzLog: null,
-      buzzedPlayer: null,
-      questionState: 'buzzing',
-      buzzPhaseDeadline: serverNow() + remaining,
-      buzzPhaseRemainingMs: null,
-      answerPhaseDeadline: null,
-      phaseStartedAt: serverNow(),
-    });
-  }
-}
 
 async function revealAnswer(){
   if (!state.isHost) return;
   const r = state.room;
-  if (!r || !r.currentCell) return;
+  if (!r || !r.currentCell || r.status !== 'question') return;
   const {ci, qi} = r.currentCell;
-  await update(ref(db, `rooms/${state.code}`), {
+  await phaseWrite(r.phaseId, {
     [`usedCells/${ci}-${qi}`]: true,
     revealAnswer: true,
     questionState: 'closed',
@@ -5847,12 +5763,15 @@ async function revealAnswer(){
     buzzPhaseDeadline: null,
     answerPhaseDeadline: null,
     buzzPhaseRemainingMs: null,
+    buzzLog: null,
   });
 }
 
 async function closeQuestion(){
   if (!state.isHost) return;
-  await update(ref(db, `rooms/${state.code}`), {
+  const r = state.room;
+  if (!r) return;
+  await phaseWrite(r.phaseId, {
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
     questionState: null, revealAnswer: false, status: 'board', buzzLog: null,
     buzzPhaseDeadline: null, answerPhaseDeadline: null, buzzPhaseRemainingMs: null,
@@ -5879,13 +5798,13 @@ async function backToBoard(){
       patch[`roundScores/${rn}/${p.id}`] = p.score || 0;
     });
   }
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await phaseWrite(r.phaseId, patch);
 }
 
 async function endGame(){
   if (!state.isHost) return;
   if (!confirm('Завершити гру і показати фінальні результати?')) return;
-  await update(ref(db, `rooms/${state.code}`), { status: 'results', currentCell: null });
+  await update(ref(db, `rooms/${state.code}`), { status: 'results', currentCell: null, phaseId: newPhaseId() });
 }
 
 async function playAgain(){
@@ -5898,6 +5817,7 @@ async function playAgain(){
   }
   await update(ref(db, `rooms/${state.code}`), {
     status: 'lobby', players, pack: null, usedCells: {},
+    phaseId: newPhaseId(),
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
     questionState: null, currentPicker: null, revealAnswer: false,
     roundsTotal: null, currentRound: null,
@@ -5951,6 +5871,7 @@ async function startFinalRound(){
   finalEntityKeys(r).forEach(k => { baseScores[k] = finalEntityScore(r, k); });
   await update(ref(db, `rooms/${state.code}`), {
     status: 'final_bid',
+    phaseId: newPhaseId(),
     currentRound: 'final',
     finalQ: { category: fq.category.trim(), q: fq.q.trim(), a: fq.a.trim() },
     finalBids: {},
@@ -6449,11 +6370,13 @@ function updateTimerOnly(){
   let sec, total;
   if (r.status === 'question' && r.questionState === 'buzzing') {
     total = buzzSec(r);
-    const deadline = r.buzzPhaseDeadline || (now + total * 1000);
+    if (!r.buzzPhaseDeadline) return;
+    const deadline = r.buzzPhaseDeadline;
     sec = Math.max(0, Math.ceil((deadline - now) / 1000));
   } else if (r.status === 'question' && (r.questionState === 'answering' || r.questionState === 'dd_answer')) {
     total = answerSec(r);
-    const deadline = r.answerPhaseDeadline || (now + total * 1000);
+    if (!r.answerPhaseDeadline) return;
+    const deadline = r.answerPhaseDeadline;
     sec = Math.max(0, Math.ceil((deadline - now) / 1000));
   } else if (r.status === 'final_bid') {
     return;
@@ -6511,11 +6434,9 @@ setInterval(() => {
         updateTimerOnly();
       }
     } else if (r.questionState === 'answering' || r.questionState === 'dd_answer') {
-      if (r.answerPhaseDeadline && now >= r.answerPhaseDeadline + BUF) {
-        if (state.isHost || (state.clockSynced && now >= r.answerPhaseDeadline + GRACE)) runTimeout(timeoutAnswerPhase);
-      } else {
-        updateTimerOnly();
-      }
+      // When the answer time runs out nothing is decided automatically — the
+      // host hears the answer and gives the verdict (the timer just shows 0).
+      updateTimerOnly();
     }
   } else if (r.status === 'final_answer') {
     if (r.finalPhaseDeadline && now >= r.finalPhaseDeadline + BUF) {
