@@ -10,6 +10,10 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-auth.js";
 
 // ============== CONFIG CHECK ==============
+// Local checkout serves v3/ under the directory containing config.js.
+if (!window.QUIZ_CONFIG && /\/v3\/(index\.html)?$/.test(window.location?.pathname || '')) {
+  try { await import('../config.js'); } catch { /* Show the setup screen below. */ }
+}
 const CONFIG = window.QUIZ_CONFIG || {};
 const FIREBASE_CONFIGURED = CONFIG.firebase &&
   CONFIG.firebase.apiKey &&
@@ -89,8 +93,14 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.10';
+const APP_VERSION = '3.11';
 const CHANGELOG = [
+  { v: '3.11', date: '15.12.2026', changes: [
+    'Повторний вхід зберігає місце за вашим обліковим записом. Однакові імена й аватари більше не замінюють гравців.',
+    'Базер приймає одного переможця до завершення часу.',
+    'Нова партія починається з чистою історією балів. Виправлено облік командного фіналу й збереження статистики.',
+    'Імпорт повідомляє про повторні та нестандартні номінали питань.',
+  ]},
   { v: '3.10', date: '15.12.2026', changes: [
     'Виправлено: вікно «Що нового» (і інші вікна) не закривалось — доводилось перезавантажувати сторінку',
   ]},
@@ -663,8 +673,7 @@ const LS_AVATAR = 'quiz:avatar';
 const LS_NAME = 'quiz:name';
 const LS_SETUP = 'quiz:setup';
 const LS_CID = 'quiz:cid';
-// A second identifier kept in this browser. If the auth id ever changes (some
-// in-app browsers drop it), we can still recognise it's the same person.
+// Retained for compatibility only. Never use a room-visible cid to claim a seat.
 function clientId(){
   let c = lsGet(LS_CID);
   if (!c) { c = 'c' + genId() + genId(); lsSet(LS_CID, c); }
@@ -710,37 +719,46 @@ async function getRoom(code){
   } catch (e) { console.error('getRoom', e); return null; }
 }
 // ============== PHASE GUARD ==============
-// Every change of the question's phase (new question, buzzer opened, someone
-// buzzed, verdict, time out, back to board…) first swaps rooms/{code}/phaseId
-// in a transaction: it only succeeds if nobody changed the phase since this
-// client last saw it. A write that comes from an old screen — a laggy phone, a
-// write queued while offline and sent minutes later, a double click — finds a
-// different phaseId and is dropped instead of closing the NEXT question or
-// taking points a second time.
+// Compare the phase and commit its entire change together. The transaction
+// may retry after concurrent writes, so always apply paths to the latest room.
 function newPhaseId(){ return Math.random().toString(36).slice(2, 10) + Date.now().toString(36); }
 async function phaseWrite(expected, patch){
   const code = state.code;
   if (!db || !code) return false;
   const next = newPhaseId();
-  const want = expected || null;
-  let res;
   try {
-    res = await runTransaction(ref(db, `rooms/${code}/phaseId`),
-      (cur) => ((cur || null) === want ? next : undefined),
-      { applyLocally: false });
+    const result = await runTransaction(ref(db, `rooms/${code}`), current => {
+      if (!current || state.code !== code || (current.phaseId || null) !== (expected || null)) return;
+      if (patch.questionState === 'answering') {
+        const pid = patch.buzzedPlayer;
+        if (current.status !== 'question' || current.questionState !== 'buzzing' ||
+            current.buzzedPlayer || !current.players?.[pid] || pid === current.hostId ||
+            hasAttempted(current, pid) || !current.buzzPhaseDeadline ||
+            serverNow() >= current.buzzPhaseDeadline) return;
+      }
+      for (const [path, value] of Object.entries(patch)) {
+        const keys = path.split('/');
+        const last = keys.pop();
+        let node = current;
+        for (const key of keys) node = node[key] ??= {};
+        if (value === null) delete node[last];
+        else node[last] = value;
+      }
+      current.phaseId = next;
+      return current;
+    }, { applyLocally: false });
+    return result.committed;
   } catch (e) { console.error('[phase]', e); return false; }
-  if (!res || !res.committed || res.snapshot.val() !== next) return false;
-  if (state.code !== code) return false;
-  if (patch && Object.keys(patch).length) {
-    try { await update(ref(db, `rooms/${code}`), patch); }
-    catch (e) { console.error('[phase write]', e); return false; }
-  }
-  return true;
 }
-async function setRoomFull(code, room){
-  if (!db) return false;
-  try { await set(ref(db, `rooms/${code}`), room); return true; }
-  catch (e) { console.error('setRoom', e); return false; }
+
+async function reserveRoom(room){
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const code = genCode();
+    const result = await runTransaction(ref(db, `rooms/${code}`),
+      current => current == null ? room : undefined, { applyLocally: false });
+    if (result.committed) return code;
+  }
+  throw new Error('Не вдалося підібрати вільний код. Спробуй ще раз.');
 }
 async function updateRoom(code, patch){
   if (!db) return false;
@@ -951,12 +969,18 @@ function extractYouTube(text){
 }
 
 function normalizeCategory(cat){
-  // Sort questions by value, fill missing with standard VALUES
-  const sorted = (cat.questions||[]).sort((a,b)=>a.value-b.value);
+  const sorted = cat.questions || [];
+  const seen = new Set();
+  for (const q of sorted) {
+    if (!VALUES.includes(q.value) || seen.has(q.value)) {
+      throw new Error(`«${cat.name}»: перевір номінал ${q.value}. Потрібно по одному питанню на ${VALUES.join(', ')} балів.`);
+    }
+    seen.add(q.value);
+  }
   const questions = [];
   for (let i=0; i<QS_PER_CAT; i++){
     const v = VALUES[i];
-    const found = sorted.find(q => q.value === v) || sorted[i];
+    const found = sorted.find(q => q.value === v);
     if (found) {
       questions.push({ value: v, q: found.q, a: found.a, explanation: found.explanation || null, image: found.image, answerImage: found.answerImage, audio: found.audio || null, video: found.video || null, youtube: found.youtube || null });
     } else {
@@ -1393,7 +1417,15 @@ function render(force){
       case 'lobby': html = viewLobby(); break;
       case 'board': html = viewBoard(); break;
       case 'question': html = viewQuestion(); break;
-      case 'results': html = viewResults(); break;
+      case 'results':
+        html = viewResults();
+        if (state.resultError || state.rankingPending) {
+          html = `<div class="container" role="alert">
+            ${state.resultError ? 'Не вдалося зберегти результат.' : 'Статистику збережено. Рейтинг поки не оновився.'}
+            <button class="btn btn-sm" data-action="retry-result">Повторити</button>
+          </div>` + html;
+        }
+        break;
       default: html = viewHome();
     }
   }
@@ -1656,7 +1688,7 @@ function viewHostSetup(){
         </div>
       </div>
       ${state.err ? `<div class="err-text">${esc(state.err)}</div>` : ''}
-      <button class="btn btn-accent btn-lg btn-full" data-action="do-host-create" style="margin-top:32px;">${icon('sparkles',18)} Створити</button>
+      <button class="btn btn-accent btn-lg btn-full" data-action="do-host-create" ${state.loading ? "disabled" : ""} style="margin-top:32px;">${icon('sparkles',18)} Створити</button>
     </div>
   `;
 }
@@ -4060,6 +4092,15 @@ async function handleAction(e){
     case 'close-question': await closeQuestion(); break;
     case 'back-to-board': await backToBoard(); break;
     case 'end-game': await endGame(); break;
+    case 'retry-result':
+      if (state.resultError) await saveGameResult();
+      else if (state.rankingPending) {
+        const uid = state.myId;
+        const profile = await loadMyProfile();
+        if (profile && state.myId === uid) await publishRanking(uid, profile);
+      }
+      render(true);
+      break;
     case 'play-again': await playAgain(); break;
     case 'leave': leave(); break;
     // Round / final actions
@@ -4288,6 +4329,7 @@ async function handleFileChange(e){
 
 async function processUploadedFile(file){
   state.setupErr = '';
+  state.setupFilePack = null;
   state.setupLoading = true; render(true);
   try {
     let pack;
@@ -4386,53 +4428,49 @@ async function handleDeletePack(id){
 
 // ============== ACTIONS ==============
 async function doJoin(){
+  if (state.loading) return;
   state.err = '';
   state.loading = true; render(true);
   // Use state (kept in sync with input via listener), not DOM lookup
   const rawCode = (state.joinCodeInput || '').replace(/\s+/g, '').toUpperCase();
   const c = rawCode;
   const name = (state.joinNameInput || lsGet(LS_NAME) || '').trim();
-  console.log('[Join] code:', JSON.stringify(c), 'length:', c.length, 'name:', JSON.stringify(name));
   if (c.length === 0) { state.err = 'Введи код кімнати'; state.loading=false; render(true); return; }
   if (c.length !== 4) { state.err = `Код має бути з 4 символів (зараз ${c.length})`; state.loading=false; render(true); return; }
   if (!name) { state.err = 'Введи нікнейм'; state.loading=false; render(true); return; }
-  const r = await getRoom(c);
-  if (!r) { state.err = `Кімнату "${c}" не знайдено. Перевір код у ведучого.`; state.loading=false; render(true); return; }
-  lsSet(LS_NAME, name);
-  const players = r.players || {};
-  const cid = clientId();
-  const existing = players[state.myId];
-
-  // Earlier copies of this same person (same browser, or same name + avatar)
-  // must be replaced, not duplicated. Their score and team carry over.
-  const lower = name.toLowerCase();
-  const ghosts = Object.values(players).filter(p =>
-    p && p.id !== state.myId && p.id !== r.hostId &&
-    ((p.cid && p.cid === cid) ||
-     ((p.name || '').trim().toLowerCase() === lower && p.avatar === state.joinAvatar))
-  );
-
-  const patch = { [`kicked/${state.myId}`]: null };
-  if (!existing) {
-    const carry = ghosts[0] || {};
-    patch[`players/${state.myId}`] = {
-      id: state.myId, name, avatar: state.joinAvatar, cid,
-      score: carry.score || 0,
-      ...(carry.teamId ? { teamId: carry.teamId } : {}),
-      ...(carry.scoreLog ? { scoreLog: carry.scoreLog } : {}),
-    };
-  } else {
-    patch[`players/${state.myId}/cid`] = cid;
-    patch[`players/${state.myId}/name`] = name;
-    patch[`players/${state.myId}/avatar`] = state.joinAvatar;
+  const uid = state.myId;
+  if (!uid || !/^[A-Z0-9]{4}$/.test(c)) {
+    state.err = 'Перевір код кімнати й підключення.'; state.loading=false; render(true); return;
   }
-  ghosts.forEach(g => {
-    patch[`players/${g.id}`] = null;
-    if (r.currentPicker === g.id) patch.currentPicker = state.myId;
-  });
-  // Write individual paths so two people joining at once can't erase each other
-  await update(ref(db, `rooms/${c}`), patch);
-  state.code = c; state.isHost = (r.hostId === state.myId);
+  const avatar = state.joinAvatar;
+  const cid = clientId();
+  try {
+    const target = ref(db, `rooms/${c}`);
+    const host = (await get(child(target, 'hostId'))).val();
+    if (!host) throw new Error('Кімнату не знайдено. Перевір код.');
+    let reason;
+    const joined = await runTransaction(child(target, 'players'), players => {
+      if (state.myId !== uid) return;
+      // A cold cache yields null. Compare it with the server before deciding.
+      if (!players) return null;
+      if (!players[host]) return;
+      const existing = players[uid];
+      if (Object.values(players).some(p =>
+          p && p.id !== uid && (p.name || '').trim().toLowerCase() === name.toLowerCase())) {
+        reason = 'Цей нікнейм уже зайнятий. Обери інший або повернись у попередній браузер.';
+        return;
+      }
+      players[uid] = { ...(existing || {score: 0}), id: uid, name, avatar, cid };
+      return players;
+    }, { applyLocally: false });
+    if (!joined.committed || !joined.snapshot.exists()) throw new Error(reason || 'Спробуй увійти ще раз.');
+    state.isHost = host === uid;
+    await remove(child(target, `kicked/${uid}`));
+  } catch (e) {
+    state.err = e.message || 'Не вдалося увійти.'; state.loading=false; render(true); return;
+  }
+  lsSet(LS_NAME, name);
+  state.code = c;
   lsSet(LS_CODE, c);
   state.screen = 'lobby'; state.loading=false; state.err = '';
   attachRoomListener(c);
@@ -4443,7 +4481,10 @@ async function doHostCreate(){
   const name = (state.hostNameInput || lsGet(LS_NAME) || '').trim();
   if (!name) { state.err = 'Введи нікнейм'; render(true); return; }
   lsSet(LS_NAME, name);
-  const c = genCode();
+  if (!state.myId || state.loading) return;
+  state.loading = true;
+  let c;
+  render(true);
   const room = {
     hostId: state.myId,
     status: 'lobby',
@@ -4455,7 +4496,9 @@ async function doHostCreate(){
     currentPicker: null, revealAnswer: false,
     createdAt: Date.now(),
   };
-  await setRoomFull(c, room);
+  try { c = await reserveRoom(room); }
+  catch (e) { state.loading = false; state.err = e.message || 'Не вдалося створити кімнату.'; render(true); return; }
+  state.loading = false;
   state.code = c; state.isHost = true; state.screen = 'lobby'; state.err='';
   lsSet(LS_CODE, c);
   attachRoomListener(c);
@@ -4498,6 +4541,12 @@ function attachRoomListener(code){
       state.lastYtToken = null; state.lastYtStopToken = null;
       state.audioPending = false; state.ytPending = false;
       state.audioBlocked = false; state.ytBlocked = false;
+    }
+    if (state.room?.gameId !== data.gameId) {
+      state.newAchievements = null;
+      state.resultError = state.rankingPending = false;
+      state.finalBidLocal = 0;
+      state.finalAnswerLocal = '';
     }
     state.room = data;
     // Record this game into the player's profile once the results are shown
@@ -4626,7 +4675,6 @@ async function startAllRounds(){
 }
 
 async function startGame(pack){
-  console.log('[startGame] pack:', pack);
   if (!pack || !pack.categories || pack.categories.length < CATS_PER_BOARD) {
     state.setupErr = `Потрібно ${CATS_PER_BOARD} категорій. У файлі знайдено: ${pack?.categories?.length || 0}.\n\nПеревір формат файлу — має бути 6 рядків що починаються з "#" і потім по 5 питань під кожним.`;
     render(true); return;
@@ -4670,7 +4718,7 @@ async function startGame(pack){
   // Reset scores only on first round
   if (isFirstRound) {
     for (const pid of Object.keys(players)) {
-      players[pid] = { ...players[pid], score: 0 };
+      players[pid] = { ...players[pid], score: 0, scoreLog: null };
     }
   }
 
@@ -4727,6 +4775,7 @@ async function startGame(pack){
     patch.gameId = `${state.code}-${Date.now()}`;
     patch.gameStartedAt = Date.now();
     patch.gameStats = null;
+    patch.roundScores = null;
     patch.roundsTotal = roundsTotal;
     patch.finalQ = null;
     patch.finalBids = null;
@@ -5227,23 +5276,82 @@ async function loadMyHostProfile(){
 }
 
 // Ведучий теж отримує свій прогрес — окрема гілка профілю
-async function saveHostResult(){
-  const r = state.room;
-  if (!r || !state.myId || !r.gameId) return;
-  if (r.testModeConfig) return;            // practice run — record nothing
-  if (state.savedGameId === r.gameId) return;
-  state.savedGameId = r.gameId;
-  try {
-    const already = await get(ref(db, `users/${state.myId}/hostHistory/${r.gameId}`));
-    if (already.exists()) return;
+// Keep packs and all other private data outside the write. One multipath
+// update commits the existing profile and history paths together. Serialize
+// tabs sharing an anonymous UID before reading either value.
+const resultJobs = new Map();
+let resultQueue = Promise.resolve();
+function saveGameResult(){
+  const r = state.room, uid = state.myId;
+  if (!db || !uid || !r?.gameId || r.status !== 'results' || r.testModeConfig ||
+      !r.players?.[uid]) return;
+  const key = uid + '/' + r.gameId;
+  if (state.savedGameId === key || resultJobs.has(key)) return resultJobs.get(key);
+  const save = async () => {
+    if (state.myId !== uid) return;
+    state.resultError = false;
+    if (state.connected === false) throw new Error('Немає зв’язку з Firebase.');
+    const host = r.hostId === uid;
+    const user = ref(db, `users/${uid}`);
+    const history = host ? 'hostHistory' : 'history';
+    const profile = host ? 'hostProfile' : 'profile';
+    const recorded = await get(child(user, `${history}/${r.gameId}`));
+    if (recorded.exists()) { state.savedGameId = key; return; }
+    // Propagate read errors. A failed read is never a new profile.
+    const snap = await get(child(user, profile));
+    if (state.myId !== uid) return;
+    const old = snap.val();
+    if (old !== null && (typeof old !== 'object' || Array.isArray(old))) {
+      throw new Error('Невідомий формат профілю. Дані не змінено.');
+    }
+    const {entry, stats, fresh} = host ? hostResult(r, old) : playerResult(r, old, uid);
+    if (state.connected === false) throw new Error('Немає зв’язку з Firebase.');
+    await update(user, { [`${history}/${r.gameId}`]: entry, [profile]: stats });
+    state.savedGameId = key;
+    if (state.myId !== uid) return;
+    if (host) state.myHostProfile = stats;
+    else state.myProfile = stats;
+    if (state.room?.gameId === r.gameId && fresh.length) {
+      state.newAchievements = fresh; render(true);
+    }
+    if (!host) await publishRanking(uid, stats);
+  };
+  const run = () => globalThis.navigator?.locks?.request
+    ? navigator.locks.request('quiz:results:' + uid, save) : save();
+  const job = resultQueue.then(run).catch(e => {
+    console.error('[saveGameResult]', e);
+    if (state.room?.gameId === r.gameId && state.myId === uid) {
+      state.resultError = true;
+      render(true);
+    }
+  }).finally(() => resultJobs.delete(key));
+  resultQueue = job;
+  resultJobs.set(key, job);
+  return job;
+}
 
+async function publishRanking(uid, prof){
+  try {
+    await update(ref(db, `leaderboard/${uid}`), {
+      name: prof.name || 'Гравець', avatar: prof.avatar || '👤',
+      games: prof.games || 0, wins: prof.wins || 0, bestScore: prof.bestScore || 0,
+      correct: prof.correct || 0, wrong: prof.wrong || 0,
+      achievements: Object.keys(prof.achievements || {}).length, updatedAt: Date.now(),
+    });
+    if (state.myId === uid) state.rankingPending = false;
+  } catch (e) {
+    console.warn('[leaderboard]', e);
+    if (state.myId === uid) { state.rankingPending = true; render(true); }
+  }
+}
+
+function hostResult(r, old){
     const playersCount = Object.values(r.players || {}).filter(p => p.id !== r.hostId).length;
     const questionsAsked = Object.keys(r.usedCells || {}).length;
     const hadMedia = !!(r.pack?.categories || []).some(c =>
       (c.questions || []).some(q => q.audio || q.video || q.youtube));
 
-    const snap = await get(ref(db, `users/${state.myId}/hostProfile`));
-    const hp = snap.exists() ? snap.val() : {
+    const hp = old ? {...old} : {
       gamesHosted: 0, questionsAsked: 0, maxPlayers: 0, achievements: {},
     };
     hp.gamesHosted = (hp.gamesHosted || 0) + 1;
@@ -5265,34 +5373,16 @@ async function saveHostResult(){
     const fresh = Object.keys(ach).filter(k => !before[k]);
     hp.achievements = ach;
 
-    await set(ref(db, `users/${state.myId}/hostHistory/${r.gameId}`), {
+    const entry = {
       gameId: r.gameId, playedAt: Date.now(), players: playersCount,
       questionsAsked, rounds: r.roundsTotal || 1, teamMode: isTeamMode(r),
-    });
-    await set(ref(db, `users/${state.myId}/hostProfile`), hp);
-    if (fresh.length) { state.newAchievements = fresh; render(true); }
-  } catch (e) {
-    console.error('[saveHostResult]', e);
-  }
+    };
+    return {entry, stats: hp, fresh};
 }
 
-// Записує результат гри в особистий профіль. Ідемпотентно за gameId.
-async function saveGameResult(){
-  const r = state.room;
-  if (!r || !state.myId) return;
-  if (!r.gameId) return;
-  if (r.testModeConfig) return;            // practice run — record nothing
-  if (state.isHost) return saveHostResult();
-  if (state.savedGameId === r.gameId) return;      // already saved this session
-  state.savedGameId = r.gameId;
-
-  try {
-    const already = await get(ref(db, `users/${state.myId}/history/${r.gameId}`));
-    if (already.exists()) return;
-
-    const me = r.players?.[state.myId];
-    if (!me) return;
-    const gs = r.gameStats?.[state.myId] || {};
+function playerResult(r, old, uid){
+    const me = r.players[uid];
+    const gs = r.gameStats?.[uid] || {};
     const teamMode = isTeamMode(r);
 
     // Did I win?
@@ -5304,21 +5394,22 @@ async function saveGameResult(){
       place = ranked.findIndex(t => t.id === me.teamId) + 1;
     } else {
       const ranked = getPlayerList(r).filter(p => p.id !== r.hostId).sort((a,b) => (b.score||0) - (a.score||0));
-      won = ranked.length > 0 && ranked[0].id === state.myId;
-      place = ranked.findIndex(p => p.id === state.myId) + 1;
+      won = ranked.length > 0 && ranked[0].id === uid;
+      place = ranked.findIndex(p => p.id === uid) + 1;
     }
 
     // Points earned in each round (scores carry over, so take the difference)
     const rs = r.roundScores || {};
     const at = (n) => {
-      const v = rs[n] && rs[n][state.myId];
+      const v = rs[n] && rs[n][uid];
       return (typeof v === 'number') ? v : null;
     };
     const a1 = at(1), a2 = at(2), a3 = at(3);
     const gain1 = a1;
     const gain2 = (a2 != null && a1 != null) ? a2 - a1 : null;
     const gain3 = (a3 != null && a2 != null) ? a3 - a2 : null;
-    const playedFinal = !!(r.finalBids && r.finalBids[teamMode ? me.teamId : state.myId]?.bidSubmitted);
+    const finalKey = teamMode ? `t${me.teamId}` : uid;
+    const playedFinal = !!r.finalBids?.[finalKey]?.bidSubmitted;
 
     const entry = {
       gameId: r.gameId,
@@ -5334,13 +5425,13 @@ async function saveGameResult(){
       wrong: gs.wrong || 0,
       buzzes: gs.buzzes || 0,
       ddWins: gs.ddWins || 0,
-      finalCorrect: !!(r.finalJudgement && r.finalJudgement[teamMode ? me.teamId : state.myId] === 'correct'),
+      finalCorrect: r.finalJudgement?.[finalKey] === 'correct',
       wasNegative: !!gs.wasNegative,
       players: Object.values(r.players||{}).filter(p => p.id !== r.hostId).length,
     };
 
     // Aggregate profile
-    const prof = (await loadMyProfile()) || {
+    const prof = old ? {...old} : {
       name: me.name, avatar: me.avatar,
       games: 0, wins: 0, totalScore: 0, bestScore: 0,
       correct: 0, wrong: 0, buzzes: 0, ddWins: 0, finalWins: 0,
@@ -5405,31 +5496,7 @@ async function saveGameResult(){
     const fresh = Object.keys(ach).filter(k => !before[k]);
     prof.achievements = ach;
 
-    await set(ref(db, `users/${state.myId}/history/${r.gameId}`), entry);
-    await set(ref(db, `users/${state.myId}/profile`), prof);
-
-    // Public card for the shared ranking table (readable by everyone)
-    try {
-      await set(ref(db, `leaderboard/${state.myId}`), {
-        name: prof.name || 'Гравець',
-        avatar: prof.avatar || '👤',
-        games: prof.games || 0,
-        wins: prof.wins || 0,
-        bestScore: prof.bestScore || 0,
-        correct: prof.correct || 0,
-        wrong: prof.wrong || 0,
-        achievements: Object.keys(prof.achievements || {}).length,
-        updatedAt: Date.now(),
-      });
-    } catch (_) { /* leaderboard is optional — ignore if rules forbid it */ }
-
-    if (fresh.length) {
-      state.newAchievements = fresh;
-      render(true);
-    }
-  } catch (e) {
-    console.error('[saveGameResult]', e);
-  }
+    return {entry, stats: prof, fresh};
 }
 
 // ============== DAILY DOUBLE ==============
@@ -5503,26 +5570,24 @@ async function buzz(){
   // nothing is registered — the player simply wasted their press.
   if (r.questionState !== 'buzzing') return;
   if (r.buzzedPlayer) return;
-  logBuzzPress(r);
+  if (!r.buzzPhaseDeadline || serverNow() >= r.buzzPhaseDeadline || state.connected === false) return;
 
   // The phase guard makes this atomic: only the first press of this buzz round
   // wins, and a press from a screen that is already out of date is dropped.
   const now = serverNow();
   const full = buzzSec(r) * 1000;
-  let remaining = full;
-  if (r.buzzPhaseDeadline) {
-    // Pressed in the last instant (or after the deadline, before the host's
-    // timeout landed): keep only what was left — never refill to the full time.
-    remaining = Math.max(1500, Math.min(full, r.buzzPhaseDeadline - now));
-  }
+  const remaining = Math.max(1, Math.min(full, r.buzzPhaseDeadline - now));
   await phaseWrite(r.phaseId, {
     buzzedPlayer: state.myId,
+    [`buzzLog/${state.myId}`]: now,
     questionState: 'answering',
     buzzPhaseRemainingMs: remaining,
     answerPhaseDeadline: now + answerSec(r) * 1000,
     phaseStartedAt: now,
     [`gameStats/${state.myId}/buzzes`]: ((r.gameStats?.[state.myId]?.buzzes) || 0) + 1,
   });
+  if (state.room?.phaseId !== r.phaseId && state.room?.questionState === 'answering' &&
+      state.room.buzzedPlayer !== state.myId && state.room.phaseStartedAt >= now) logBuzzPress(state.room);
 }
 
 // Records the moment this player pressed the buzzer (server time), for the
@@ -5821,13 +5886,14 @@ async function playAgain(){
   if (!r) return;
   const players = { ...r.players };
   for (const pid of Object.keys(players)) {
-    players[pid] = { ...players[pid], score: 0 };
+    players[pid] = { ...players[pid], score: 0, scoreLog: null };
   }
   await update(ref(db, `rooms/${state.code}`), {
     status: 'lobby', players, pack: null, usedCells: {},
     phaseId: newPhaseId(),
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
     questionState: null, currentPicker: null, revealAnswer: false,
+    roundScores: null, gameStats: null, gameId: null,
     roundsTotal: null, currentRound: null,
     finalQ: null, finalBids: null, finalJudgement: null, finalBaseScores: null,
     teamScores: isTeamMode(r) ? Object.fromEntries(teamsOf(r).map(t => [t.id, 0])) : null,
@@ -6208,13 +6274,7 @@ async function leave(){
           // Host leaving — delete room
           await deleteRoom(state.code);
         } else {
-          const players = { ...r.players };
-          delete players[state.myId];
-          if (Object.keys(players).length === 0) {
-            await deleteRoom(state.code);
-          } else {
-            await update(ref(db, `rooms/${state.code}`), { players });
-          }
+          await remove(ref(db, `rooms/${state.code}/players/${state.myId}`));
         }
       }
     } catch (e) { console.error(e); }
@@ -6239,6 +6299,10 @@ async function init(){
   // Track clock skew between this device and Firebase servers, so timers work
   // even if the player's local clock is wrong (a common cause of "buzzer dead").
   try {
+    onValue(ref(db, '.info/connected'), snap => {
+      state.connected = snap.val() === true;
+      if (state.connected && state.resultError && state.room?.status === 'results') saveGameResult();
+    });
     onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
       const off = snap.val();
       if (typeof off === 'number') { state.serverTimeOffset = off; state.clockSynced = true; }
