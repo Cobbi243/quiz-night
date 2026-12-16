@@ -93,8 +93,13 @@ function finalEntityKeys(r){
 }
 
 // ============== VERSION & CHANGELOG ==============
-const APP_VERSION = '3.11';
+const APP_VERSION = '3.12';
 const CHANGELOG = [
+  { v: '3.12', date: '16.12.2026', changes: [
+    'Базер одразу показує натискання. У нових кімнатах медіа паку не передаються повторно під час відповіді.',
+    'Завантажені паки раундів зберігаються у браузері ведучого.',
+    'У лобі зайняті аватари недоступні для інших учасників.',
+  ]},
   { v: '3.11', date: '15.12.2026', changes: [
     'Повторний вхід зберігає місце за вашим обліковим записом. Однакові імена й аватари більше не замінюють гравців.',
     'Базер приймає одного переможця до завершення часу.',
@@ -711,11 +716,30 @@ function genCode(){
 function genId(){ return Math.random().toString(36).slice(2,12); }
 
 // ============== STORAGE LAYER (Firebase) ==============
+// New rooms keep the immutable round pack outside the transactional state.
+// A single atomic update starts the round. Older rooms retain their flat layout.
+function roomPath(code){
+  return 'rooms/' + code + (state.splitCode === code ? '/live' : '');
+}
+function readRoom(data){
+  return data?.live ? {...data.live, pack:data.pack || null} : data;
+}
+async function writeRound(patch){
+  const code = state.code;
+  const root = ref(db, 'rooms/' + code);
+  if (state.splitCode !== code) return update(root, patch);
+  const {pack, ...live} = patch;
+  const changes = {pack};
+  for (const [key,value] of Object.entries(live)) changes['live/' + key] = value;
+  return update(root, changes);
+}
 async function getRoom(code){
   if (!db) return null;
   try {
     const snap = await get(ref(db, `rooms/${code}`));
-    return snap.exists() ? snap.val() : null;
+    const data = snap.val();
+    if (data) state.splitCode = data.live ? code : null;
+    return readRoom(data);
   } catch (e) { console.error('getRoom', e); return null; }
 }
 // ============== PHASE GUARD ==============
@@ -727,7 +751,7 @@ async function phaseWrite(expected, patch){
   if (!db || !code) return false;
   const next = newPhaseId();
   try {
-    const result = await runTransaction(ref(db, `rooms/${code}`), current => {
+    const result = await runTransaction(ref(db, roomPath(code)), current => {
       if (!current || state.code !== code || (current.phaseId || null) !== (expected || null)) return;
       if (patch.questionState === 'answering') {
         const pid = patch.buzzedPlayer;
@@ -762,7 +786,7 @@ async function reserveRoom(room){
 }
 async function updateRoom(code, patch){
   if (!db) return false;
-  try { await update(ref(db, `rooms/${code}`), patch); return true; }
+  try { await update(ref(db, roomPath(code)), patch); return true; }
   catch (e) { console.error('updateRoom', e); return false; }
 }
 async function deleteRoom(code){
@@ -772,8 +796,7 @@ async function deleteRoom(code){
 function listenRoom(code, callback){
   if (!db) return () => {};
   const r = ref(db, `rooms/${code}`);
-  const unsub = onValue(r, snap => callback(snap.val()));
-  return () => off(r);
+  return onValue(r, snap => callback(readRoom(snap.val())));
 }
 
 // Packs storage (per-user)
@@ -1482,11 +1505,13 @@ function render(force){
         a2.innerHTML = b2.innerHTML;
         if (atBottom) a2.scrollTop = a2.scrollHeight;
       }
-      if (typingInChat) { attachListeners(); return; }
+      if (typingInChat && state.room?.status !== 'question') { attachListeners(); return; }
     }
 
-    overlayEl.innerHTML = overlay;
-    state.lastOverlayHtml = overlay;
+    if (!typingInChat) {
+      overlayEl.innerHTML = overlay;
+      state.lastOverlayHtml = overlay;
+    }
   }
 
   // While a question is on screen, only refresh the parts that change. Rewriting
@@ -1660,6 +1685,7 @@ function viewJoin(){
           <button class="avatar-btn" data-action="pick-avatar-file" data-who="join" title="Своя картинка">＋</button>
         </div>
       </div>
+      <div class="err-text" id="avatar-warning" hidden>Цей аватар уже зайнятий. Обери інший.</div>
       ${state.err ? `<div class="err-text">${esc(state.err)}</div>` : ''}
       <button class="btn btn-accent btn-lg btn-full" data-action="do-join" ${state.loading?'disabled':''} style="margin-top:32px;">
         ${state.loading ? `<span class="spin">${icon('loader',18)}</span>` : icon('chevronRight',18)} Зайти в кімнату
@@ -1750,7 +1776,7 @@ function viewLobby(){
         ${(() => {
           const rt = state.setupRoundsTotal;
           const packs = state.setupRoundPacks || {};
-          const collected = Object.keys(packs).length;
+          const collected = Object.keys(packs).filter(n => Number(n) <= rt && packs[n]).length;
           let ready = !!rt;
           if (rt) for (let i = 1; i <= rt; i++) if (!packs[i]) ready = false;
           const playersIn = playerList.filter(p => p.id !== r.hostId).length;
@@ -2509,9 +2535,11 @@ function viewQuestion(){
       </div>`;
     }
   } else if (r.questionState === 'buzzing' && !state.isHost) {
-    controls += `<button class="buzz-btn" data-action="buzz" ${iAttempted?'disabled':''}>
-      ${iAttempted ? 'Ти вже відповідав' : 'НАТИСНИ ЩОБ ВІДПОВІСТИ'}
+    const pending = state.pendingBuzz === r.phaseId;
+    controls += `<button class="buzz-btn" data-action="buzz" ${iAttempted || pending ? 'disabled':''}>` +
+      `${pending ? 'Надсилаємо…' : iAttempted ? 'Ти вже відповідав' : 'НАТИСНИ ЩОБ ВІДПОВІСТИ'}
     </button>`;
+
     controls += !iAttempted
       ? `<div style="text-align:center; font-size:12px; color:var(--ink-dim);">або натисни <b>Пробіл</b>${r.antiSpamConfig ? ' · 🔥 хардкор: 1 сек між натисканнями' : ''}</div>`
       : `<div style="text-align:center;"><button class="btn btn-ghost btn-sm" data-action="resync">${icon('loader',12)} Базер завис? Оновити</button></div>`;
@@ -3687,7 +3715,7 @@ function attachListeners(){
   });
   // The buzzer must react to the very first touch. On iOS the first tap can be
   // swallowed as a hover event, so respond to pointerdown instead of click.
-  document.querySelectorAll('.buzz-btn[data-action="buzz"], .buzz-btn[data-action="buzz"]').forEach(el => {
+  document.querySelectorAll('.buzz-btn[data-action="buzz"]').forEach(el => {
     if (el._fastBound) return;
     el._fastBound = true;
     el.addEventListener('pointerdown', (ev) => {
@@ -3703,8 +3731,10 @@ function attachListeners(){
   });
   // Track join/host inputs so state persists across re-renders
   const joinCode = document.getElementById('join-code');
+  watchAvatars(joinCode);
   if (joinCode) joinCode.addEventListener('input', e => {
     state.joinCodeInput = e.target.value;
+    watchAvatars(joinCode);
   });
   const joinName = document.getElementById('join-name');
   if (joinName) joinName.addEventListener('input', e => {
@@ -3980,12 +4010,8 @@ async function handleAction(e){
       render(true); break;
     case 'leave-mode-select': state.subScreen = null; render(true); break;
     case 'pick-rounds':
-      // Just set the number of rounds; don't start. Keep already-picked packs that still fit.
+      // Only active slots count toward readiness. Keep the rest for a later switch back.
       state.setupRoundsTotal = parseInt(el.dataset.rounds, 10);
-      // Drop packs for rounds beyond the new total
-      Object.keys(state.setupRoundPacks).forEach(k => {
-        if (parseInt(k,10) > state.setupRoundsTotal) delete state.setupRoundPacks[k];
-      });
       state.setupErr = '';
       render(true); break;
     case 'pick-round-pack':
@@ -4023,7 +4049,7 @@ async function handleAction(e){
     case 'set-team-mode':
       state.setupTeamMode = el.dataset.team === '1';
       if (state.isHost && state.code) {
-        update(ref(db, `rooms/${state.code}`), {
+        update(ref(db, roomPath(state.code)), {
           teamModeConfig: state.setupTeamMode,
           teamCountConfig: state.setupTeamMode ? (state.setupTeamCount || 2) : null,
         }).catch(()=>{});
@@ -4044,7 +4070,7 @@ async function handleAction(e){
     case 'set-team-count':
       state.setupTeamCount = parseInt(el.dataset.count, 10);
       if (state.isHost && state.code && state.setupTeamMode) {
-        update(ref(db, `rooms/${state.code}`), { teamCountConfig: state.setupTeamCount }).catch(()=>{});
+        update(ref(db, roomPath(state.code)), { teamCountConfig: state.setupTeamCount }).catch(()=>{});
       }
       render(true); break;
     case 'assign-team':
@@ -4057,7 +4083,9 @@ async function handleAction(e){
       state.setupCountdownSeconds = parseInt(el.dataset.sec, 10);
       render(true); break;
     case 'go-question-setup': state.subScreen = 'questionSetup'; state.setupSource = null; state.setupErr=''; render(true); break;
-    case 'leave-question-setup': state.subScreen = 'modeSelect'; state.editingRound = null; state.setupErr=''; render(true); break;
+    case 'leave-question-setup':
+      state.subScreen = state.room?.status === 'round_done' ? null : 'modeSelect';
+      state.editingRound = null; state.setupErr=''; render(true); break;
     case 'set-source':
       state.setupSource = el.dataset.source || null;
       state.setupErr='';
@@ -4279,7 +4307,7 @@ async function handleAction(e){
         break;
       }
       try {
-        await update(ref(db, `rooms/${state.code}/finalBids/${k2}`), { bid: v2, bidSubmitted: true });
+        await update(ref(db, `${roomPath(state.code)}/finalBids/${k2}`), { bid: v2, bidSubmitted: true });
         state.editingBidKey = null; state.editBidValue = null;
         render(true);
       } catch (err) {
@@ -4417,7 +4445,7 @@ async function saveCurrentPack(pack){
 async function useSavedPack(id){
   const found = state.savedPacks.find(p => p.id === id);
   if (!found) return;
-  await startGame(found.pack);
+  await assignPackToRound(found.pack);
 }
 async function handleDeletePack(id){
   if (!confirm('Видалити цей пак назавжди?')) return;
@@ -4427,6 +4455,39 @@ async function handleDeletePack(id){
 }
 
 // ============== ACTIONS ==============
+let avatarWatch;
+function watchAvatars(input){
+  const code = input?.value.trim().toUpperCase();
+  const paint = () => {
+    const busy = avatarWatch?.busy || new Set();
+    for (const button of document.querySelectorAll('[data-action="join-avatar"]')) {
+      button.disabled = busy.has(button.dataset.avatar);
+      button.style.opacity = button.disabled ? '0.3' : '';
+      button.title = button.disabled ? 'Зайнято' : '';
+    }
+    const warning = document.getElementById('avatar-warning');
+    const join = document.querySelector('[data-action="do-join"]');
+    if (warning) warning.hidden = !busy.has(state.joinAvatar);
+    if (join) join.disabled = state.loading || busy.has(state.joinAvatar);
+  };
+  if (avatarWatch && code === avatarWatch.code) return paint();
+  avatarWatch?.stop?.();
+  avatarWatch = null;
+  if (!input) return;
+  paint();
+  if (!/^[A-Z0-9]{4}$/.test(code) || !db) return;
+  const watch = avatarWatch = {code};
+  const root = ref(db, 'rooms/' + code);
+  get(child(root,'live/hostId')).then(snap => {
+    if (avatarWatch !== watch) return;
+    watch.stop = onValue(child(root, snap.exists() ? 'live/players' : 'players'), snapshot => {
+      if (avatarWatch !== watch) return;
+      watch.busy = new Set(Object.entries(snapshot.val() || {})
+        .filter(([id]) => id !== state.myId).map(([,p]) => p?.avatar));
+      paint();
+    });
+  }).catch(() => {}); // The join transaction always checks again.
+}
 async function doJoin(){
   if (state.loading) return;
   state.err = '';
@@ -4445,8 +4506,11 @@ async function doJoin(){
   const avatar = state.joinAvatar;
   const cid = clientId();
   try {
-    const target = ref(db, `rooms/${c}`);
-    const host = (await get(child(target, 'hostId'))).val();
+    const root = ref(db, 'rooms/' + c);
+    const live = child(root, 'live');
+    const split = (await get(child(live, 'hostId'))).val();
+    const target = split ? live : root;
+    const host = split || (await get(child(target, 'hostId'))).val();
     if (!host) throw new Error('Кімнату не знайдено. Перевір код.');
     let reason;
     const joined = await runTransaction(child(target, 'players'), players => {
@@ -4460,10 +4524,15 @@ async function doJoin(){
         reason = 'Цей нікнейм уже зайнятий. Обери інший або повернись у попередній браузер.';
         return;
       }
+      if (Object.entries(players).some(([id,p]) => id !== uid && p?.avatar === avatar)) {
+        reason = 'Цей аватар уже зайнятий. Обери інший.';
+        return;
+      }
       players[uid] = { ...(existing || {score: 0}), id: uid, name, avatar, cid };
       return players;
     }, { applyLocally: false });
     if (!joined.committed || !joined.snapshot.exists()) throw new Error(reason || 'Спробуй увійти ще раз.');
+    state.splitCode = split ? c : null;
     state.isHost = host === uid;
     await remove(child(target, `kicked/${uid}`));
   } catch (e) {
@@ -4471,6 +4540,10 @@ async function doJoin(){
   }
   lsSet(LS_NAME, name);
   state.code = c;
+  if (state.isHost) {
+    state.room = await getRoom(c);
+    await restoreSetupFromStorage();
+  }
   lsSet(LS_CODE, c);
   state.screen = 'lobby'; state.loading=false; state.err = '';
   attachRoomListener(c);
@@ -4496,9 +4569,10 @@ async function doHostCreate(){
     currentPicker: null, revealAnswer: false,
     createdAt: Date.now(),
   };
-  try { c = await reserveRoom(room); }
+  try { c = await reserveRoom({live:room}); }
   catch (e) { state.loading = false; state.err = e.message || 'Не вдалося створити кімнату.'; render(true); return; }
   state.loading = false;
+  state.splitCode = c;
   state.code = c; state.isHost = true; state.screen = 'lobby'; state.err='';
   lsSet(LS_CODE, c);
   attachRoomListener(c);
@@ -4530,6 +4604,8 @@ function attachRoomListener(code){
       }
     }
     // Reset anti-spam cooldown when a new cell/question begins
+    const phaseChanged = data.status === 'question' &&
+      (data.phaseId !== state.room?.phaseId || data.questionState !== state.room?.questionState);
     const prevCell = state.room?.currentCell;
     const newCell = data.currentCell;
     const cellChanged = JSON.stringify(prevCell) !== JSON.stringify(newCell);
@@ -4562,14 +4638,14 @@ function attachRoomListener(code){
     }
     // If the host has the score-edit modal open, avoid a full re-render (it would
     // flicker). Just refresh the score number shown in the modal incrementally.
-    if (state.editingScorePlayerId && document.getElementById('modal-score-value')) {
+    if (!phaseChanged && state.editingScorePlayerId && document.getElementById('modal-score-value')) {
       const p = data.players && data.players[state.editingScorePlayerId];
       if (p) updateScoreModalOnly(p.score || 0);
       // Update the underlying hash so a later real change still renders
       state.lastRenderHash = computeHash();
       return;
     }
-    render();
+    render(phaseChanged);
   });
 }
 
@@ -4596,14 +4672,38 @@ function validatePack(pack){
   return problems;
 }
 
-// Assign a chosen pack to the round slot the host is editing, then return to mode select
-// Keeps the host's prepared packs across a page reload
+// IndexedDB stores structured packs without the localStorage string quota.
+function setupStore(key, value){
+  return new Promise((resolve,reject) => {
+    const open = indexedDB.open('quiz-rounds',1);
+    open.onupgradeneeded = () => open.result.createObjectStore('setups');
+    open.onerror = open.onblocked = () => reject(new Error('Storage unavailable'));
+    open.onsuccess = () => {
+      const connection = open.result;
+      try {
+        const tx = connection.transaction('setups', value === undefined ? 'readonly' : 'readwrite');
+        const store = tx.objectStore('setups');
+        const request = value === undefined ? store.get(key) :
+          value === null ? store.delete(key) : store.put(value,key);
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(tx.error);
+      } catch (error) { reject(error); }
+      finally { connection.close(); }
+    };
+  });
+}
+function setupKey(){
+  return [state.myId,state.code,state.room?.createdAt || 0].join(':');
+}
+let lastSetup, setupQueue = Promise.resolve();
 function saveSetupToStorage(){
-  try {
-    lsSet(LS_SETUP, JSON.stringify({
+  if (!state.isHost || !state.code) return;
+  const key = setupKey();
+  const data = {
+      key,
       rounds: state.setupRoundsTotal,
-      packs: state.setupRoundPacks,
-      finalQ: state.setupFinalQ,
+      packs: {...state.setupRoundPacks},
+      finalQ: {...state.setupFinalQ},
       buzzSec: state.setupBuzzSeconds,
       answerSec: state.setupAnswerSeconds,
       buzzMode: state.setupBuzzMode,
@@ -4615,16 +4715,43 @@ function saveSetupToStorage(){
       ddCount: state.setupDDCount,
       testMode: state.setupTestMode,
       savedAt: Date.now(),
-    }));
-  } catch (_) { /* too big for storage — packs simply won't survive a reload */ }
+  };
+  const settings = JSON.stringify({...data,packs:Object.keys(data.packs),savedAt:0});
+  if (lastSetup?.settings === settings &&
+      Object.keys(data.packs).every(i => lastSetup.packs[i] === data.packs[i])) return setupQueue;
+  lastSetup = {settings,packs:data.packs};
+  setupQueue = setupQueue.then(async () => {
+    try {
+      await setupStore(key,data);
+      lsDel(LS_SETUP);
+    } catch {
+      try { localStorage.setItem(LS_SETUP,JSON.stringify(data)); }
+      catch {
+        lastSetup = null;
+        if (setupKey() === key && !state.storageWarning) {
+          state.storageWarning = true;
+          alert('Не вдалося зберегти паки в браузері. Не оновлюй сторінку до кінця гри.');
+        }
+      }
+    }
+  });
+  return setupQueue;
 }
 
-function restoreSetupFromStorage(){
+async function restoreSetupFromStorage(){
+  if (!state.isHost || !state.code) return;
+  const key = setupKey();
+  await setupQueue;
+  let d;
+  try { d = await setupStore(key); } catch {}
   try {
-    const raw = lsGet(LS_SETUP);
-    if (!raw) return;
-    const d = JSON.parse(raw);
-    if (!d || !d.savedAt || (Date.now() - d.savedAt) > 12 * 3600 * 1000) return; // stale
+    const old = JSON.parse(lsGet(LS_SETUP) || 'null');
+    if (old && (old.key === key || (!old.key && lsGet(LS_CODE) === state.code &&
+        Date.now() - old.savedAt <= 12 * 3600 * 1000)) &&
+        (!d || old.savedAt > d.savedAt)) d = old;
+  } catch {}
+  if (!d || setupKey() !== key || !state.isHost) return;
+  try {
     if (d.rounds) state.setupRoundsTotal = d.rounds;
     if (d.packs) state.setupRoundPacks = d.packs;
     if (d.finalQ) state.setupFinalQ = d.finalQ;
@@ -4650,7 +4777,15 @@ async function assignPackToRound(pack){
   const roundN = state.editingRound || 1;
   state.setupRoundPacks[roundN] = pack;
   state.editingRound = null;
-  saveSetupToStorage();
+  const code = state.code;
+  await saveSetupToStorage();
+  if (!state.isHost || state.code !== code) return;
+  if (state.room?.status === 'round_done' && roundN === state.room.currentRound + 1) {
+    state.setupCurrentRound = roundN;
+    state.setupRoundsTotal = state.room.roundsTotal;
+    await startGame(pack);
+    return;
+  }
   state.subScreen = 'modeSelect';
   state.setupSource = null;
   state.setupFilePack = null;
@@ -4670,6 +4805,9 @@ async function startAllRounds(){
       render(true); return;
     }
   }
+  const code = state.code;
+  await saveSetupToStorage();
+  if (!state.isHost || state.code !== code) return;
   state.setupCurrentRound = 1;
   await startGame(state.setupRoundPacks[1]);
 }
@@ -4797,7 +4935,7 @@ async function startGame(pack){
     }
     patch.countdownSecondsConfig = (typeof state.setupCountdownSeconds === 'number' && state.setupCountdownSeconds > 0) ? state.setupCountdownSeconds : 5;
   }
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await writeRound(patch);
   state.subScreen = null;
   state.screen = 'board';
   state.setupLoading = false; state.setupErr = '';
@@ -4970,7 +5108,7 @@ function ensureYtPlayer(){
 async function playVideoForAll(){
   if (!state.isHost || !state.code) { state.ytWrite = 'не ведучий/нема коду'; return; }
   try {
-    await update(ref(db, `rooms/${state.code}`), {
+    await update(ref(db, roomPath(state.code)), {
       ytToken: genId(),
       ytPlayAt: serverNow() + 700,
       ytPlaying: true,
@@ -4984,7 +5122,7 @@ async function playVideoForAll(){
 
 async function stopVideoForAll(){
   if (!state.isHost || !state.code) return;
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     ytPlaying: false,
     ytStopToken: genId(),
   });
@@ -5099,7 +5237,7 @@ function syncAudioSource(){
 async function playAudioForAll(){
   if (!state.isHost || !state.code) return;
   const at = serverNow() + 700; // small lead so slower devices catch up
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     audioToken: genId(),
     audioPlayAt: at,
     audioPlaying: true,
@@ -5108,7 +5246,7 @@ async function playAudioForAll(){
 
 async function stopAudioForAll(){
   if (!state.isHost || !state.code) return;
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     audioPlaying: false,
     audioStopToken: genId(),
   });
@@ -5577,7 +5715,15 @@ async function buzz(){
   const now = serverNow();
   const full = buzzSec(r) * 1000;
   const remaining = Math.max(1, Math.min(full, r.buzzPhaseDeadline - now));
-  await phaseWrite(r.phaseId, {
+  if (state.pendingBuzz && state.pendingBuzz === r.phaseId) return;
+  state.pendingBuzz = r.phaseId;
+  const button = document.querySelector?.('.buzz-btn');
+  if (button) {
+    if (state.lastSwap) delete state.lastSwap['.qs-controls'];
+    button.disabled = true;
+    button.textContent = 'Надсилаємо…';
+  }
+  const accepted = await phaseWrite(r.phaseId, {
     buzzedPlayer: state.myId,
     [`buzzLog/${state.myId}`]: now,
     questionState: 'answering',
@@ -5586,6 +5732,10 @@ async function buzz(){
     phaseStartedAt: now,
     [`gameStats/${state.myId}/buzzes`]: ((r.gameStats?.[state.myId]?.buzzes) || 0) + 1,
   });
+  if (state.pendingBuzz === r.phaseId) {
+    state.pendingBuzz = null;
+    if (!accepted && state.room?.phaseId === r.phaseId) render(true);
+  }
   if (state.room?.phaseId !== r.phaseId && state.room?.questionState === 'answering' &&
       state.room.buzzedPlayer !== state.myId && state.room.phaseStartedAt >= now) logBuzzPress(state.room);
 }
@@ -5603,7 +5753,7 @@ function logBuzzPress(r){
     const times = Object.values(log).filter(t => typeof t === 'number');
     if (times.length && now - Math.min(...times) > BUZZ_LATE_WINDOW_MS) return;
     r.buzzLog = { ...log, [state.myId]: now };
-    update(ref(db, `rooms/${state.code}/buzzLog`), { [state.myId]: now }).catch(() => {});
+    update(ref(db, `${roomPath(state.code)}/buzzLog`), { [state.myId]: now }).catch(() => {});
   } catch (_) {}
 }
 
@@ -5877,7 +6027,7 @@ async function backToBoard(){
 async function endGame(){
   if (!state.isHost) return;
   if (!confirm('Завершити гру і показати фінальні результати?')) return;
-  await update(ref(db, `rooms/${state.code}`), { status: 'results', currentCell: null, phaseId: newPhaseId() });
+  await update(ref(db, roomPath(state.code)), { status: 'results', currentCell: null, phaseId: newPhaseId() });
 }
 
 async function playAgain(){
@@ -5888,7 +6038,7 @@ async function playAgain(){
   for (const pid of Object.keys(players)) {
     players[pid] = { ...players[pid], score: 0, scoreLog: null };
   }
-  await update(ref(db, `rooms/${state.code}`), {
+  await writeRound({
     status: 'lobby', players, pack: null, usedCells: {},
     phaseId: newPhaseId(),
     currentCell: null, buzzedPlayer: null, attemptedBy: [],
@@ -5909,6 +6059,8 @@ async function goNextRound(nextRoundNum){
   state.setupCurrentRound = nextRoundNum;
   state.setupRoundsTotal = r.roundsTotal || nextRoundNum;
   // Use the pack collected during setup
+  if (!state.setupRoundPacks?.[nextRoundNum]) await restoreSetupFromStorage();
+  if (state.room?.phaseId !== r.phaseId || !state.isHost) return;
   const pack = state.setupRoundPacks?.[nextRoundNum];
   if (!pack) {
     // Fallback: if packs weren't pre-collected (e.g. old flow), ask to pick
@@ -5928,7 +6080,7 @@ async function goNextRound(nextRoundNum){
 async function skipToResults(){
   if (!state.isHost) return;
   if (!confirm('Завершити гру без фінального раунду?')) return;
-  await update(ref(db, `rooms/${state.code}`), { status: 'results' });
+  await update(ref(db, roomPath(state.code)), { status: 'results' });
 }
 
 async function startFinalRound(){
@@ -5943,7 +6095,7 @@ async function startFinalRound(){
   // Keys are final entities: team keys (t1, t2...) in team mode, else player ids.
   const baseScores = {};
   finalEntityKeys(r).forEach(k => { baseScores[k] = finalEntityScore(r, k); });
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     status: 'final_bid',
     phaseId: newPhaseId(),
     currentRound: 'final',
@@ -5964,7 +6116,7 @@ async function timeoutFinalPhase(){
   if (!fresh) return;
   if (fresh.status !== 'final_answer') return;
   if (!fresh.finalPhaseDeadline || serverNow() < fresh.finalPhaseDeadline) return;
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     status: 'final_reveal',
     finalPhaseDeadline: null,
     finalRevealIndex: 0,
@@ -5982,7 +6134,7 @@ async function submitFinalBid(){
   const maxBid = Math.max(FINAL_MIN_BID_CAP, cur);
   const bid = state.finalBidLocal;
   if (!Number.isInteger(bid) || bid < 0 || bid > maxBid) return;
-  await update(ref(db, `rooms/${state.code}/finalBids/${key}`), {
+  await update(ref(db, `${roomPath(state.code)}/finalBids/${key}`), {
     bid, bidSubmitted: true, bidSubmittedAt: Date.now(),
     byName: r.players?.[state.myId]?.name || '',
   });
@@ -6000,7 +6152,7 @@ async function submitFinalAnswer(){
   const existing = r.finalBids?.[key];
   const bidVal = (existing && typeof existing.bid === 'number') ? existing.bid : 0;
   const bidSubmitted = !!(existing && existing.bidSubmitted);
-  await update(ref(db, `rooms/${state.code}/finalBids/${key}`), {
+  await update(ref(db, `${roomPath(state.code)}/finalBids/${key}`), {
     bid: bidVal, bidSubmitted,
     answer: ans, answerSubmitted: true, answerSubmittedAt: Date.now(),
     answerByName: r.players?.[state.myId]?.name || '',
@@ -6009,7 +6161,7 @@ async function submitFinalAnswer(){
 
 async function startFinalAnswerPhase(){
   if (!state.isHost) return;
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     status: 'final_answer',
     finalPhaseDeadline: serverNow() + FINAL_SECONDS * 1000,
   });
@@ -6017,7 +6169,7 @@ async function startFinalAnswerPhase(){
 
 async function goFinalReveal(){
   if (!state.isHost) return;
-  await update(ref(db, `rooms/${state.code}`), { status: 'final_reveal', finalRevealIndex: 0 });
+  await update(ref(db, roomPath(state.code)), { status: 'final_reveal', finalRevealIndex: 0 });
 }
 
 // Advance to reveal the next player's answer
@@ -6026,7 +6178,7 @@ async function nextFinalReveal(){
   const r = state.room;
   if (!r) return;
   const cur = r.finalRevealIndex || 0;
-  await update(ref(db, `rooms/${state.code}`), { finalRevealIndex: cur + 1 });
+  await update(ref(db, roomPath(state.code)), { finalRevealIndex: cur + 1 });
 }
 
 // ============== CHAT ==============
@@ -6052,7 +6204,7 @@ async function sendChat(){
   const inp = document.getElementById('chat-input');
   if (inp) inp.value = '';
   try {
-    await set(ref(db, `rooms/${state.code}/chat/${msgId}`), msg);
+    await set(ref(db, `${roomPath(state.code)}/chat/${msgId}`), msg);
   } catch (e) {
     console.error('[sendChat]', e);
   }
@@ -6085,7 +6237,7 @@ async function judgeFinalPlayer(entityKey, verdict){
       patch[`players/${entityKey}/scoreLog`] = addScoreLog(pl0, delta0, verdict === 'correct' ? '✓ Фінал' : '✗ Фінал');
     }
   }
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await update(ref(db, roomPath(state.code)), patch);
 }
 
 async function finalizeFinal(){
@@ -6094,7 +6246,7 @@ async function finalizeFinal(){
   if (!r) return;
   // Scores already applied live via judgeFinalPlayer. Just move to results.
   try {
-    await update(ref(db, `rooms/${state.code}`), { status: 'results' });
+    await update(ref(db, roomPath(state.code)), { status: 'results' });
   } catch (e) {
     console.error('[finalizeFinal] failed:', e);
     alert('Помилка завершення: ' + (e.message || e));
@@ -6145,7 +6297,7 @@ async function undoScoreLog(t){
     patch[`teamScores/${p.teamId}`] = ts;
   }
   updateScoreModalOnly(next);
-  update(ref(db, `rooms/${state.code}`), patch).catch(err => console.error('[undo score]', err));
+  update(ref(db, roomPath(state.code)), patch).catch(err => console.error('[undo score]', err));
 }
 function renderScoreLog(p){
   const log = scoreLogOf(p).slice().reverse();
@@ -6176,7 +6328,7 @@ async function applyScoreDelta(delta){
   r.players[pid].scoreLog = addScoreLog(r.players[pid], delta, '✏ ведучий вручну');
   updateScoreModalOnly(next);
   // Persist in the background
-  update(ref(db, `rooms/${state.code}/players/${pid}`), { score: next, scoreLog: r.players[pid].scoreLog }).catch(e => console.error('[score]', e));
+  update(ref(db, `${roomPath(state.code)}/players/${pid}`), { score: next, scoreLog: r.players[pid].scoreLog }).catch(e => console.error('[score]', e));
 }
 
 async function applyScoreExact(){
@@ -6195,7 +6347,7 @@ async function applyScoreExact(){
   }
   state.scoreEditInputValue = '';
   updateScoreModalOnly(v);
-  update(ref(db, `rooms/${state.code}/players/${pid}`), logNow ? { score: v, scoreLog: logNow } : { score: v }).catch(e => console.error('[score]', e));
+  update(ref(db, `${roomPath(state.code)}/players/${pid}`), logNow ? { score: v, scoreLog: logNow } : { score: v }).catch(e => console.error('[score]', e));
 }
 
 // Update only the score number shown in the open edit modal — avoids a full
@@ -6226,7 +6378,7 @@ async function assignPlayerTeam(pid, teamId){
   let next = teamId;
   if (!Number.isFinite(next)) next = 1;
   if (next > n) next = 1;
-  await update(ref(db, `rooms/${state.code}/players/${pid}`), { teamId: next });
+  await update(ref(db, `${roomPath(state.code)}/players/${pid}`), { teamId: next });
 }
 
 async function autoAssignTeams(){
@@ -6240,7 +6392,7 @@ async function autoAssignTeams(){
   const patch = {};
   shuffled.forEach((p, i) => { patch[`players/${p.id}/teamId`] = (i % n) + 1; });
   if (Object.keys(patch).length === 0) return;
-  await update(ref(db, `rooms/${state.code}`), patch);
+  await update(ref(db, roomPath(state.code)), patch);
 }
 
 async function kickPlayer(pid){
@@ -6251,7 +6403,7 @@ async function kickPlayer(pid){
   const pname = p?.name || 'гравця';
   if (!confirm(`Видалити ${pname} з гри?`)) return;
   // Remove player + mark them kicked so their client can react
-  await update(ref(db, `rooms/${state.code}`), {
+  await update(ref(db, roomPath(state.code)), {
     [`players/${pid}`]: null,
     [`kicked/${pid}`]: true,
   });
@@ -6274,11 +6426,17 @@ async function leave(){
           // Host leaving — delete room
           await deleteRoom(state.code);
         } else {
-          await remove(ref(db, `rooms/${state.code}/players/${state.myId}`));
+          await remove(ref(db, `${roomPath(state.code)}/players/${state.myId}`));
         }
       }
     } catch (e) { console.error(e); }
   }
+  if (state.isHost && state.code) {
+    const key = setupKey();
+    setupQueue = setupQueue.then(() => setupStore(key,null)).catch(() => {});
+  }
+  lastSetup = null;
+  state.storageWarning = false;
   lsDel(LS_CODE);
   state.screen = 'home'; state.code=''; state.room=null; state.isHost=false;
   state.subScreen=null; state.setupSource=null; state.setupAiPreview=null;
@@ -6293,7 +6451,6 @@ async function leave(){
 
 // ============== INIT ==============
 async function init(){
-  restoreSetupFromStorage();
   render(true);
   if (!FIREBASE_CONFIGURED) return;
   // Track clock skew between this device and Firebase servers, so timers work
@@ -6327,6 +6484,7 @@ async function init(){
           state.code = savedCode;
           state.isHost = (r.hostId === state.myId);
           state.room = r;
+          if (state.isHost) await restoreSetupFromStorage();
           state.screen = (['board','question','results'].includes(r.status)) ? r.status : 'lobby';
           // For round_done/final_* statuses, screen doesn't matter — render() uses room.status
           if (['round_done','final_bid','final_reveal'].includes(r.status)) state.screen = 'lobby';
